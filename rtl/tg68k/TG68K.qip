@@ -1,4 +1,4 @@
-# TG68K.C 68030 core (030_mmu branch) for the Mac LC II.
+# MacSE30 TG68K.C 68030 kernel and PMMU on the Mac LC II 16-bit bus.
 # Order matters: package, then ALU, PMMU and cache (instantiated by the
 # kernel / top wrapper), then the kernel, then the Mac bus wrapper.
 #

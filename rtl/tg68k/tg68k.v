@@ -56,9 +56,15 @@ module tg68k (
 	output        dbg_walk_cycle_o      // BUILD#10: 1 while the PMMU walker is borrowing the bus
 );
 
-	assign dbg_walk_cycle_o = walk_cycle;
-
 wire  [1:0] tg68_busstate;
+wire pmmu_walker_req, dbg_pmmu_fault_o, fill_active;
+wire busreq_ack, busrel_ack;
+reg bgack, bus_granted, bus_acked, bus_acked_d;
+reg walk_cycle, en_E;
+reg [2:0] s_state;
+wire xVma;
+
+assign dbg_walk_cycle_o = walk_cycle;
 
 // ---------------------------------------------------------------------------
 // 68030 on-chip I/D cache enable (TG68K_Cache_030).
@@ -72,12 +78,16 @@ localparam USE_68030_CACHE = 1'b0;
 wire        cache_read_hit;     // current CPU access is a cacheable read that HIT the cache
 wire [15:0] cache_kernel_data;  // 16-bit word fed to the kernel on a cache hit (skips the bus)
 
-// Suppress clkena while the walker is borrowing the bus so the (stalled) CPU
-// pipeline does not advance during a page-table walk. On a cache read-hit the
-// access completes with no bus cycle, so clkena pulses immediately (like a
-// busstate=01 no-access cycle) instead of waiting for s_state 7.
-wire        tg68_clkena = phi1 && (s_state == 7 || tg68_busstate == 2'b01 || cache_read_hit)
-                          && !walk_cycle && !fill_active;
+// A PMMU fault releases the kernel without acknowledging a data beat.
+wire        kernel_pmmu_busy, kernel_cp_berr_ack;
+wire        kernel_wronly_rd, kernel_dib_sub;
+wire        kernel_parked = kernel_pmmu_busy || dbg_pmmu_fault_o || pmmu_walker_req;
+wire        kernel_internal = s_state == 0 && !kernel_parked && !busreq_ack &&
+                              !bus_granted && (tg68_busstate == 2'b01 ||
+                              kernel_wronly_rd || kernel_dib_sub || cache_read_hit);
+wire        kernel_ready = s_state == 7 || kernel_internal;
+wire        kernel_fault = s_state == 0 && dbg_pmmu_fault_o && !pmmu_walker_req;
+wire        tg68_clkena = phi1 && (kernel_ready || kernel_fault) && !walk_cycle && !fill_active;
 wire [31:0] tg68_addr;
 wire [15:0] tg68_din;
 reg  [15:0] tg68_din_r;
@@ -97,7 +107,6 @@ wire        tg68_rw;
 // window to transfer the 32-bit descriptor as two big-endian 16-bit cycles,
 // reusing the proven s_state timing via the eff_* overrides.
 // ---------------------------------------------------------------------------
-wire        pmmu_walker_req;
 wire        pmmu_walker_we;
 wire [31:0] pmmu_walker_addr;
 wire [31:0] pmmu_walker_wdat;
@@ -125,7 +134,7 @@ wire  [3:0] dbg_rf_waddr;
 wire  [7:0] dbg_ustate;
 wire        dbg_use_base;
 wire  [1:0] dbg_setstate, dbg_state;
-wire        dbg_pmmu_busy;        // kernel pmmu_busy (the bsr.w-hold gate)
+wire        dbg_pmmu_busy = kernel_pmmu_busy;
 wire [31:0] dbg_memaddr_drega;    // memaddr_delta_rega (held by the bsr.w fix)
 // move.b decode-sequence probes: find where the absolute-EA (ld_nn / set_addrlong)
 // transition is lost when the instruction fetch stalls on a PMMU walk.
@@ -145,10 +154,8 @@ wire  [4:0] dbg_pmmu_wstate;
 // the last descriptor addr/data the walker read. Decides desc_valid(I) vs limit(L)
 // vs supervisor(S) vs buserr(B) for the $40A03F18 root[10] early-term fault.
 wire [15:0] dbg_pmmu_fstat;
-wire        dbg_pmmu_fault_o;
 wire [31:0] dbg_pmmu_wddata, dbg_pmmu_wdaddr;
 
-reg         walk_cycle;   // 1 = a walker word transfer is borrowing the bus
 reg         walk_word;    // 0 = high word @addr, 1 = low word @addr+2
 reg  [15:0] walk_hi;      // captured high word (big-endian: bits 31:16)
 // Re-read-until-stable (2026-06-24): the borrowed walk READ is intermittently
@@ -174,12 +181,13 @@ wire [15:0] walk_dout_word = walk_word ? pmmu_walker_wdat[15:0]     : pmmu_walke
 // Like the PMMU walker it borrows the Mac bus via the eff_* overrides below.
 // All of these are tied 0 when USE_68030_CACHE=0 (no_cache arm), so eff_*,
 // clkena and the s_state FSM reduce exactly to the uncached design.
-wire        fill_active;     // 1 = fill engine is reading a line on the (parked) bus
 wire [31:0] fill_bus_addr;   // current 16-bit read address during a fill
 
 // Effective bus controls: the walker (highest priority) or the fill engine drive
 // the (otherwise CPU-owned) main bus; outside both these are the kernel's signals.
-wire [1:0]  eff_busstate = walk_cycle ? (pmmu_walker_we ? 2'b11 : 2'b10) : (fill_active ? 2'b10 : tg68_busstate);
+wire        park_bus = s_state == 0 && (kernel_parked || kernel_wronly_rd || kernel_dib_sub);
+wire [1:0]  eff_busstate = walk_cycle ? (pmmu_walker_we ? 2'b11 : 2'b10) :
+                           fill_active ? 2'b10 : park_bus ? 2'b01 : tg68_busstate;
 wire        eff_rw       = walk_cycle ? ~pmmu_walker_we : (fill_active ? 1'b1  : tg68_rw);
 wire        eff_uds_n    = walk_cycle ? 1'b0 : (fill_active ? 1'b0 : tg68_uds_n);
 wire        eff_lds_n    = walk_cycle ? 1'b0 : (fill_active ? 1'b0 : tg68_lds_n);
@@ -202,8 +210,6 @@ assign      uds_n = uds_n_r;
 assign      lds_n = lds_n_r;
 assign      rw_n = rw_r;
 
-reg   [2:0] s_state;
-
 always @(posedge clk) begin
 	if (reset) begin
 		s_state <= 0;
@@ -211,6 +217,7 @@ always @(posedge clk) begin
 		rw_r <= 1;
 		uds_n_r <= 1;
 		lds_n_r <= 1;
+		tg68_din_r <= 16'd0;
 	end else begin
 		addr <= eff_addr;
 
@@ -288,12 +295,10 @@ reg Vpai;
 assign vma_n = rVma;
 
 // Internal stop just one cycle before E falling edge
-wire xVma = ~rVma & (eCntr == 8) & en_E;
+assign xVma = ~rVma & (eCntr == 8) & en_E;
 
 assign E_PosClkEn = (phi2 & (eCntr == 5) & en_E);
 assign E_NegClkEn = (phi2 & (eCntr == 9) & en_E);
-
-reg en_E;
 
 always @( posedge clk) begin
 	if (reset) begin
@@ -332,10 +337,8 @@ assign bg_n = bg_n_r;
 
 // process the bus request at the start of any bus cycle
 // (start at only instruction fetch doesn't work well with ACSI DMA)
-wire busreq_ack = !br_n /*&& tg68_busstate == 0*/ && s_state == 0;
-wire busrel_ack = bus_acked && !bgack;
-
-reg bgack, bus_granted, bus_acked, bus_acked_d;
+assign busreq_ack = !br_n && s_state == 0;
+assign busrel_ack = bus_acked && !bgack;
 
 always @(posedge clk) begin
 	if (reset) begin
@@ -379,7 +382,7 @@ end
 	always @(posedge clk) begin
 		if (reset)
 			berr_hold <= 1'b0;
-		else if (kernel_make_berr || kernel_trap_berr || (phi1 && s_state == 0))
+		else if (kernel_make_berr || kernel_trap_berr || kernel_cp_berr_ack || (phi1 && s_state == 0))
 			berr_hold <= 1'b0;
 		else if (berr)
 			berr_hold <= 1'b1;
@@ -410,14 +413,20 @@ end
 		.clk            ( clk           ),
 		.nReset         ( ~reset        ),
 		.clkena_in      ( tg68_clkena   ),
+		.beat_valid     ( kernel_ready  ),
+		.dsack          ( 2'b01         ),
 		// On a cache read-hit the kernel takes data straight from the cache
 		// (no bus cycle ran, so tg68_din_r is stale); otherwise the latched
 		// bus word. cache_read_hit is constant 0 when USE_68030_CACHE=0.
-		.data_in        ( cache_read_hit ? cache_kernel_data : tg68_din_r ),
+		.data_in        ( cache_read_hit ? cache_kernel_data :
+		                  kernel_wronly_rd ? 16'd0 : tg68_din_r ),
 		.IPL            ( ipl           ),
 		.IPL_autovector ( 1'b0          ),
 		.berr           ( berr_held     ),
 		.clr_berr       ( /*tg68_clr_berr*/ ),
+		.cp_berr_ack    ( kernel_cp_berr_ack ),
+		.wronly_rd_out  ( kernel_wronly_rd   ),
+		.dib_sub_out    ( kernel_dib_sub     ),
 		.CPU            ( cpu           ), // 00->68000  01->68010  10->68030 (PMMU+caches, 030_mmu branch)
 		.addr_out       ( tg68_addr     ),
 		.data_write     ( tg68_dout_k   ),
@@ -443,6 +452,8 @@ end
 		// spurious 030 double bus fault on the ROM's FC=7 MOVES probe).
 		.debug_make_berr ( kernel_make_berr ),
 		.debug_trap_berr ( kernel_trap_berr ),
+		.debug_pmmu_busy ( kernel_pmmu_busy ),
+		.debug_TG68_PC   ( kernel_tg68_pc ),
 
 		// 68030 cache control + PMMU address taps (consumed by the cache below).
 		.pmmu_addr_log      ( cache_addr_log     ),
@@ -466,7 +477,6 @@ end
 `ifdef A30_TRACE
 		// --- A30 alias-bit divergence probe (LC II post-MMU; sim-only) ---
 		,
-		.debug_TG68_PC       ( kernel_tg68_pc ),
 		.debug_reg_QA        ( dbg_reg_qa    ),
 		.debug_memaddr_reg   ( dbg_memaddr_reg ),
 		.debug_memaddr_delta ( dbg_memaddr_delta ),
@@ -482,7 +492,6 @@ end
 		.debug_use_base      ( dbg_use_base  ),
 		.debug_setstate      ( dbg_setstate  ),
 		.debug_state         ( dbg_state     ),
-		.debug_pmmu_busy     ( dbg_pmmu_busy ),
 		.debug_memaddr_delta_rega ( dbg_memaddr_drega ),
 		.debug_next_micro_state ( dbg_next_ustate ),
 		.debug_opcode        ( dbg_opcode      ),

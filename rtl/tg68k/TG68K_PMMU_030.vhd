@@ -30,6 +30,7 @@ entity TG68K_PMMU_030 is
     reg_sel        : in  std_logic_vector(4 downto 0); -- brief(14:10): 00010=TT0 00011=TT1 10000=TC 10010=SRP 10011=CRP 11000=MMUSR
     reg_wdat       : in  std_logic_vector(31 downto 0);
     reg_rdat       : out std_logic_vector(31 downto 0);
+    reg_rsel       : in  std_logic_vector(4 downto 0); -- reg_rdat's selector: brief(14:10) without reg_sel's state gating (timing)
     reg_part       : in  std_logic; -- '1' = high, '0' = low for 64-bit regs (CRP/SRP)
     reg_fd         : in  std_logic; -- '1' = flush disable (PMOVEFD)
     
@@ -135,6 +136,16 @@ architecture rtl of TG68K_PMMU_030 is
   signal CRP_L  : std_logic_vector(31 downto 0); -- CPU Root Pointer low 32 bits (64-bit total)
   signal SRP_H  : std_logic_vector(31 downto 0); -- Supervisor Root Pointer high 32 bits
   signal SRP_L  : std_logic_vector(31 downto 0); -- Supervisor Root Pointer low 32 bits (64-bit total)
+  -- PMOVE transfers CRP/SRP as one quad-word operand.  The kernel presents the
+  -- high and low longwords on separate cycles, so keep the first longword out
+  -- of the live translation context until the second one arrives.  Otherwise
+  -- the low source read can itself be translated through a half-new root.
+  signal CRP_H_stage       : std_logic_vector(31 downto 0) := (others => '0');
+  signal SRP_H_stage       : std_logic_vector(31 downto 0) := (others => '0');
+  signal CRP_H_stage_valid : std_logic := '0';
+  signal SRP_H_stage_valid : std_logic := '0';
+  signal CRP_FD_stage      : std_logic := '0';
+  signal SRP_FD_stage      : std_logic := '0';
   signal TT0    : std_logic_vector(31 downto 0); -- Transparent Translation Register 0
   signal TT1    : std_logic_vector(31 downto 0); -- Transparent Translation Register 1
   signal MMUSR  : std_logic_vector(15 downto 0); -- MMU Status Register (MC68030 UM 9.7.4: architecturally 16 bits)
@@ -177,10 +188,6 @@ architecture rtl of TG68K_PMMU_030 is
   signal ttr0_wp_comb    : std_logic;
   signal ttr1_ci_comb    : std_logic;
   signal ttr1_wp_comb    : std_logic;
-  signal atc_success_comb : std_logic;
-  signal atc_phys_comb    : std_logic_vector(31 downto 0);
-  signal atc_ci_comb      : std_logic;
-  signal atc_wp_comb      : std_logic;
   -- BUG #416: Track which addr_log/fc produced the current addr_phys_reg.
   -- ATC translations update addr_phys_reg on rising_edge, but addr_log changes
   -- combinationally after the Kernel's assignment in the same edge. This creates
@@ -212,6 +219,14 @@ architecture rtl of TG68K_PMMU_030 is
   -- Debug: sticky fault status latch (captures MMUSR at exact moment of fault)
   signal debug_fault_status_latch : std_logic_vector(15 downto 0) := (others => '0');
   signal debug_fault_status_valid : std_logic := '0';  -- Set once, never cleared (sticky)
+  -- First internal walker timeout. For hardware diagnosis, the timeout request
+  -- temporarily replaces the otherwise per-level ptr2/ptr3 debug snapshots.
+  signal debug_timeout_seen     : std_logic := '0';
+  signal debug_timeout_mem_addr : std_logic_vector(31 downto 0) := (others => '0');
+  signal debug_timeout_mem_wdat : std_logic_vector(31 downto 0) := (others => '0');
+  signal debug_timeout_mem_we   : std_logic := '0';
+  signal debug_timeout_wstate   : std_logic_vector(4 downto 0) := (others => '0');
+  signal debug_timeout_count    : std_logic_vector(15 downto 0) := (others => '0');
 
   -- Walker fault signals (driven only by walker)
   signal walker_fault       : std_logic := '0';
@@ -227,6 +242,9 @@ architecture rtl of TG68K_PMMU_030 is
   signal saved_fc           : std_logic_vector(2 downto 0) := (others => '0');
   signal saved_is_insn      : std_logic := '0';
   signal saved_rw           : std_logic := '0';
+  -- a write for write protection: R/W low or RMC (UM 9.5.3.1), so CAS2/CAS/TAS fault
+  -- on their read; the M bit is still set at the write, not at the RMC read
+  signal saved_wacc         : std_logic := '0';
   signal req_prev           : std_logic := '0';
   signal translation_pending : std_logic := '0';
   -- ATC (Address Translation Cache), 22 entries per MC68030 hardware
@@ -259,6 +277,28 @@ architecture rtl of TG68K_PMMU_030 is
   signal atc_mru_update_idx : integer range 0 to ATC_ENTRIES-1 := 0;  -- Index to update
   signal atc_mbit_inval_req : std_logic := '0';  -- Request ATC invalidation for M-bit miss (per WinUAE)
   signal atc_mbit_inval_idx : integer range 0 to ATC_ENTRIES-1 := 0;  -- Index to invalidate
+  -- the same-clock ATC hit (fast_xlat below)
+  signal fast_hit  : std_logic;
+  signal fast_phys : std_logic_vector(31 downto 0);
+  signal fast_ci   : std_logic;
+  signal fast_wp   : std_logic;
+  -- the fast set: the few most recently used ATC entries, at the TC page size, that
+  -- fast_xlat compares in the same clock (fast_set below loads and clears them)
+  constant FAST_ENTRIES : integer := 4;
+  type fs_addr_t is array(0 to FAST_ENTRIES-1) of std_logic_vector(31 downto 0);
+  type fs_fc_t   is array(0 to FAST_ENTRIES-1) of std_logic_vector(2 downto 0);
+  type fs_bit_t  is array(0 to FAST_ENTRIES-1) of std_logic;
+  signal fs_valid     : fs_bit_t := (others => '0');
+  signal fs_mru       : fs_bit_t := (others => '0');   -- pseudo-LRU, as the ATC's
+  signal fs_fc        : fs_fc_t  := (others => (others => '0'));
+  signal fs_log       : fs_addr_t := (others => (others => '0'));  -- the logical page (aligned)
+  signal fs_phys      : fs_addr_t := (others => (others => '0'));  -- the physical page (aligned)
+  signal fs_ci        : fs_bit_t := (others => '0');
+  signal fs_wp        : fs_bit_t := (others => '0');
+  signal fs_wr_ok     : fs_bit_t := (others => '0');   -- a write may use the entry: M set, WP clear
+  signal fs_user_ok   : fs_bit_t := (others => '0');   -- a user access may: U_ACC
+  signal fs_page_mask : std_logic_vector(31 downto 0) := x"FFFFF000";  -- the TC page, registered
+  signal fs_cfg_seq   : unsigned(7 downto 0) := (others => '0');
   signal translated_match_dbg : std_logic;
   signal walk_req  : std_logic;
   signal walker_completed : std_logic := '0';
@@ -1055,11 +1095,22 @@ architecture rtl of TG68K_PMMU_030 is
     base_page_shift : integer;      -- TC.PS value (8-15)
     level : integer;                -- walk_level where page descriptor was found
     idx_bits : tc_bits_array_t;     -- tc_idx_bits: (0)=TIA, (1)=TIB, (2)=TIC, (3)=TID
-    fcl : std_logic                 -- TC.FCL (Function Code Lookup)
+    fcl : std_logic;                -- TC.FCL (Function Code Lookup)
+    is_root_pointer : std_logic := '0'  -- root pointer itself is DT=01 (no table read at all)
   ) return integer is
     variable result : integer;
   begin
     result := base_page_shift;
+    -- Root pointer itself holds a DT=01 page descriptor: no table read ever
+    -- happened, so NO index field was consumed by a lookup - all configured
+    -- TC fields fold into the offset regardless of FCL (WinUAE cpummu30.cpp
+    -- mmu030_table_search, t=0/descr_num=0 case). This is distinct from
+    -- "page found via a TIA-indexed A-table entry" (also level=0, but TIA
+    -- WAS consumed there) - see the FCL=0 level=0 branch below.
+    if is_root_pointer = '1' then
+      result := result + idx_bits(0) + idx_bits(1) + idx_bits(2) + idx_bits(3);
+      return result;
+    end if;
     -- Add remaining index bits based on termination level
     -- FCL=0:
     --   Level 0 (TIA): add TIB + TIC + TID
@@ -1121,47 +1172,11 @@ begin
     ttr1_ci_comb <= ci1;
     ttr1_wp_comb <= wp1;
   end process;
-  -- Successful ATC hits can also bypass the registered translation result.
-  -- This keeps addr_phys/cache attributes aligned with the current request and
-  -- avoids stalling a clean cached access behind the previous cycle's output.
-  process(addr_log, fc, rw, tc_en, mmudis, atc_valid, atc_flush_req, atc_fc,
-          atc_shift, atc_log_base, atc_phys_base, atc_attr, atc_buserr)
-    variable aligned_addr : std_logic_vector(31 downto 0);
-    variable phys_base    : unsigned(31 downto 0);
-    variable offset       : unsigned(31 downto 0);
-    variable phys_result  : unsigned(31 downto 0);
-  begin
-    atc_success_comb <= '0';
-    atc_phys_comb    <= (others => '0');
-    atc_ci_comb      <= '0';
-    atc_wp_comb      <= '0';
-
-    if tc_en = '1' and mmudis = '0' then
-      for i in 0 to ATC_ENTRIES-1 loop
-        if atc_valid(i) = '1' and atc_flush_req = '0' then
-          aligned_addr := align_addr(addr_log, atc_shift(i));
-          if atc_fc(i) = fc and aligned_addr = atc_log_base(i) then
-            if rw = '1' or atc_attr(i)(1) = '1' or atc_attr(i)(0) = '1' or atc_buserr(i) = '1' then
-              -- Only bypass successful cached translations. Faulting ATC entries
-              -- still go through the registered path so the fault handshake can
-              -- latch MMUSR/fault state before the CPU is released.
-              if atc_buserr(i) = '0' and
-                 not (rw = '0' and atc_attr(i)(0) = '1') and
-                 not (fc(2) = '0' and atc_attr(i)(3) = '0') then
-                phys_base := unsigned(atc_phys_base(i));
-                offset    := unsigned(addr_log) - unsigned(atc_log_base(i));
-                phys_result := phys_base + offset;
-                atc_success_comb <= '1';
-                atc_phys_comb    <= std_logic_vector(phys_result);
-                atc_ci_comb      <= atc_attr(i)(2);
-                atc_wp_comb      <= atc_attr(i)(0);
-              end if;
-            end if;
-          end if;
-        end if;
-      end loop;
-    end if;
-  end process;
+  -- BUG #466: the former "ATC combinational bypass" process was DEAD logic -
+  -- its atc_*_comb outputs were never consumed by the addr_phys/attribute
+  -- muxes (correctness is provided by the BUG #416 busy gating), while its
+  -- 22-way compare tree cost area and misled readers into believing hit
+  -- attributes were cycle-aligned combinationally. Removed.
   -- Reset and register writes
   process(clk, nreset)
     -- Variables for TC validation (MMU configuration exception detection)
@@ -1181,6 +1196,12 @@ begin
       CRP_L <= (others => '0');
       SRP_H <= (others => '0');
       SRP_L <= (others => '0');
+      CRP_H_stage <= (others => '0');
+      SRP_H_stage <= (others => '0');
+      CRP_H_stage_valid <= '0';
+      SRP_H_stage_valid <= '0';
+      CRP_FD_stage <= '0';
+      SRP_FD_stage <= '0';
       TT0   <= (others => '0');
       TT1   <= (others => '0');
       MMUSR <= (others => '0');
@@ -1197,6 +1218,13 @@ begin
     elsif rising_edge(clk) then
       atc_flush_req <= '0';
       mmusr_update_ack <= '0';
+      -- PFLUSH invalidates more than the associative entries: any registered
+      -- translation produced from an entry on this same edge must also become
+      -- stale.  Advance the translation generation on the edge that services
+      -- the pending flush; pflush_active keeps the CPU interlocked until then.
+      if pflush_clear_atc = '1' and wstate = W_IDLE then
+        xlat_cfg_seq <= xlat_cfg_seq + 1;
+      end if;
       -- BUG #154 FIX: Clear mmu_config_error when kernel acknowledges the trap
       -- This prevents infinite exception loops - the error latches until the
       -- kernel takes the trap and pulses mmu_config_ack
@@ -1253,6 +1281,8 @@ begin
         TT0(15) <= '0';
         TT1(15) <= '0';
         ptest_active <= '0';
+        CRP_H_stage_valid <= '0';
+        SRP_H_stage_valid <= '0';
         xlat_cfg_seq <= xlat_cfg_seq + 1;
       elsif ptest_update_mmusr = '1' then
         -- Highest priority: PTEST instruction (MC68030 specification)
@@ -1281,9 +1311,16 @@ begin
         -- Privilege check is performed by TG68KdotC_Kernel before asserting reg_we,
         -- so no additional FC check is needed here
         -- Invalidate "fresh translation" key when translation context changes.
-        if reg_sel = "00010" or reg_sel = "00011" or reg_sel = "10000" or
-           reg_sel = "10010" or reg_sel = "10011" then
+        if reg_sel = "00010" or reg_sel = "00011" or reg_sel = "10000" then
           xlat_cfg_seq <= xlat_cfg_seq + 1;
+        end if;
+        -- A root-pointer first half belongs only to its immediately following
+        -- second half.  Any other PMOVE abandons the incomplete transfer.
+        if reg_sel /= "10011" then
+          CRP_H_stage_valid <= '0';
+        end if;
+        if reg_sel /= "10010" then
+          SRP_H_stage_valid <= '0';
         end if;
         -- synthesis translate_off
         report "PMMU_REG_WRITE: sel=" & integer'image(to_integer(unsigned(reg_sel))) &
@@ -1349,25 +1386,33 @@ begin
               -- MC68030 UM 9.5.1.1: DT is a 2-bit field (codes $0..$3), reserved bits 47-34
               report "PMMU_REG_WRITE: SRP_H reg_part=" & std_logic'image(reg_part) &
                      " reg_wdat=" & integer'image(to_integer(signed(reg_wdat))) severity note;
-              SRP_H <= reg_wdat and CRP_HIGH_MASK;
-              -- MC68030 MMU Configuration Exception: DT=0 (invalid descriptor)
-              -- Per spec: Register is loaded BEFORE exception is taken.
-              -- BUG #445: sticky latch — valid DT does not clear it (see TC write).
-              if reg_wdat(1 downto 0) = "00" then
-                mmu_config_error <= '1';
-                -- synthesis translate_off
-                report "MMU_CONFIG: SRP_H DT=00 (invalid descriptor type)" severity warning;
-                -- synthesis translate_on
-              end if;
+              SRP_H_stage <= reg_wdat and CRP_HIGH_MASK;
+              SRP_H_stage_valid <= '1';
+              SRP_FD_stage <= reg_fd;
             else
               -- SRP LOW WORD (bits 31-0): Table Address[31:4] + Reserved[3:0]
               -- MC68030 spec: Table address bits 31-4, reserved bits 3-0 must be zero
               report "PMMU_REG_WRITE: SRP_L reg_part=" & std_logic'image(reg_part) &
                      " reg_wdat=" & integer'image(to_integer(signed(reg_wdat))) severity note;
-              SRP_L <= reg_wdat and CRP_LOW_MASK;
-            end if;
-            if reg_fd = '0' then  -- Only flush if NOT PMOVEFD
-              atc_flush_req <= '1'; -- SRP changes invalidate all cached translations
+              -- Commit the complete quad-word and its architectural side
+              -- effects together. A low half without the immediately preceding
+              -- high half is not an architectural PMOVE and must not partially
+              -- mutate the active translation root.
+              if SRP_H_stage_valid = '1' then
+                SRP_H <= SRP_H_stage;
+                SRP_L <= reg_wdat and CRP_LOW_MASK;
+                if SRP_H_stage(1 downto 0) = "00" then
+                  mmu_config_error <= '1';
+                  -- synthesis translate_off
+                  report "MMU_CONFIG: SRP_H DT=00 (invalid descriptor type)" severity warning;
+                  -- synthesis translate_on
+                end if;
+                if SRP_FD_stage = '0' then
+                  atc_flush_req <= '1';
+                end if;
+                xlat_cfg_seq <= xlat_cfg_seq + 1;
+              end if;
+              SRP_H_stage_valid <= '0';
             end if;
           when "10011" =>  -- CRP: P-reg 0x13
             -- CRP register write - MC68030 Long-Format Root Pointer per User's Manual section 9.2.2
@@ -1376,26 +1421,29 @@ begin
               -- MC68030 UM 9.5.1.1: DT is a 2-bit field (codes $0..$3), reserved bits 47-34
               report "PMMU_REG_WRITE: CRP_H reg_part=" & std_logic'image(reg_part) &
                      " reg_wdat=" & integer'image(to_integer(signed(reg_wdat))) severity note;
-              CRP_H <= reg_wdat and CRP_HIGH_MASK;
-              -- MC68030 MMU Configuration Exception: DT=0 (invalid descriptor)
-              -- Per spec: Register is loaded BEFORE exception is taken.
-              -- BUG #445: sticky latch — valid DT does not clear it (see TC write).
-              if reg_wdat(1 downto 0) = "00" then
-                mmu_config_error <= '1';
-                -- synthesis translate_off
-                report "MMU_CONFIG: CRP_H DT=00 (invalid descriptor type)" severity warning;
-                -- synthesis translate_on
-              end if;
+              CRP_H_stage <= reg_wdat and CRP_HIGH_MASK;
+              CRP_H_stage_valid <= '1';
+              CRP_FD_stage <= reg_fd;
             else
               -- CRP LOW WORD (bits 31-0): Table Address[31:4] + Reserved[3:0]
               -- MC68030 spec: Table address bits 31-4, reserved bits 3-0 must be zero
               report "PMMU_REG_WRITE: CRP_L reg_part=" & std_logic'image(reg_part) &
                      " reg_wdat=" & integer'image(to_integer(signed(reg_wdat))) severity note;
-              CRP_L <= reg_wdat and CRP_LOW_MASK;
-            end if;
-            -- CRP changes invalidate ATC unless PMOVEFD (flush disable)
-            if reg_fd = '0' then
-              atc_flush_req <= '1';
+              if CRP_H_stage_valid = '1' then
+                CRP_H <= CRP_H_stage;
+                CRP_L <= reg_wdat and CRP_LOW_MASK;
+                if CRP_H_stage(1 downto 0) = "00" then
+                  mmu_config_error <= '1';
+                  -- synthesis translate_off
+                  report "MMU_CONFIG: CRP_H DT=00 (invalid descriptor type)" severity warning;
+                  -- synthesis translate_on
+                end if;
+                if CRP_FD_stage = '0' then
+                  atc_flush_req <= '1';
+                end if;
+                xlat_cfg_seq <= xlat_cfg_seq + 1;
+              end if;
+              CRP_H_stage_valid <= '0';
             end if;
           when "11000" =>
             -- PMOVE to MMUSR ignores unimplemented/reserved bits.
@@ -1441,14 +1489,15 @@ begin
   -- BUG #178 FIX: Use correct extension word P-register selectors (bits 14-10):
   --   TT0: 00010 (0x02), TT1: 00011 (0x03), TC: 10000 (0x10)
   --   SRP: 10010 (0x12), CRP: 10011 (0x13), MMUSR: 11000 (0x18)
-  reg_rdat <= TT0                          when reg_sel = "00010" else
-              TT1                          when reg_sel = "00011" else
-              TC                           when reg_sel = "10000" else
-              SRP_H                        when reg_sel = "10010" and reg_part = '1' else
-              SRP_L                        when reg_sel = "10010" and reg_part = '0' else
-              CRP_H                        when reg_sel = "10011" and reg_part = '1' else
-              CRP_L                        when reg_sel = "10011" and reg_part = '0' else
-              X"0000" & MMUSR when reg_sel = "11000" else
+  -- Selected by reg_rsel, without reg_sel's state gating (timing)
+  reg_rdat <= TT0                          when reg_rsel = "00010" else
+              TT1                          when reg_rsel = "00011" else
+              TC                           when reg_rsel = "10000" else
+              SRP_H                        when reg_rsel = "10010" and reg_part = '1' else
+              SRP_L                        when reg_rsel = "10010" and reg_part = '0' else
+              CRP_H                        when reg_rsel = "10011" and reg_part = '1' else
+              CRP_L                        when reg_rsel = "10011" and reg_part = '0' else
+              X"0000" & MMUSR when reg_rsel = "11000" else
               (others => '0');
   debug_mmusr <= MMUSR;
   -- BUG #446: Expose the sticky illegal-reg_sel latch.
@@ -1497,10 +1546,11 @@ begin
   debug_saved_fc     <= saved_fc;
   debug_ptr1_desc_addr <= ptr1_desc_addr_reg;
   debug_ptr1_desc_data <= ptr1_desc_data_reg;
-  debug_ptr2_desc_addr <= ptr2_desc_addr_reg;
-  debug_ptr2_desc_data <= ptr2_desc_data_reg;
-  debug_ptr3_desc_addr <= ptr3_desc_addr_reg;
-  debug_ptr3_desc_data <= ptr3_desc_data_reg;
+  debug_ptr2_desc_addr <= debug_timeout_mem_addr when debug_timeout_seen = '1' else ptr2_desc_addr_reg;
+  debug_ptr2_desc_data <= debug_timeout_mem_wdat when debug_timeout_seen = '1' else ptr2_desc_data_reg;
+  debug_ptr3_desc_addr <= x"544F" & debug_timeout_count when debug_timeout_seen = '1' else ptr3_desc_addr_reg;
+  debug_ptr3_desc_data <= x"54494D" & "00" & debug_timeout_wstate & debug_timeout_mem_we
+                          when debug_timeout_seen = '1' else ptr3_desc_data_reg;
   -- DEBUG: Monitor all PMMU register reads (disabled for simulation speed)
   -- process(reg_sel, reg_part, TC, TT0, TT1, SRP_H, SRP_L, CRP_H, CRP_L, MMUSR)
   -- begin ... end process;
@@ -1542,6 +1592,25 @@ begin
     tib_bits := to_integer(unsigned(TC(11 downto 8)));
     tic_bits := to_integer(unsigned(TC(7 downto 4)));
     tid_bits := to_integer(unsigned(TC(3 downto 0)));
+    -- BUG #463 FIX: per MC68030 UM ("if any of these fields are zero, the
+    -- remaining fields are ignored"), TI fields AFTER the first zero must not
+    -- participate anywhere. The TC validator already stops summing at the
+    -- first zero, but the index/shift math added ALL fields - a spec-legal
+    -- TC like TIA=8,TIB=12,TIC=0,TID=5 passed validation yet every level's
+    -- index was shifted by the ghost TID (silent mistranslation; WinUAE
+    -- computes shifts top-down and stops at the first zero). Zeroing the
+    -- trailing fields HERE makes every consumer (get_table_index,
+    -- calc_effective_page_shift, total-bits, final-level detection) agree.
+    if tia_bits = 0 then
+      tib_bits := 0;
+      tic_bits := 0;
+      tid_bits := 0;
+    elsif tib_bits = 0 then
+      tic_bits := 0;
+      tid_bits := 0;
+    elsif tic_bits = 0 then
+      tid_bits := 0;
+    end if;
     tc_idx_bits(0) <= tia_bits;
     tc_idx_bits(1) <= tib_bits;
     tc_idx_bits(2) <= tic_bits;
@@ -1600,6 +1669,127 @@ begin
     -- No need to re-check here
   end process;
   
+  -- the same-clock ATC hit: a clean access through an entry of the fast set answers in the
+  -- same clock (UM 11.2.6); misses, faults and walks take the registered path a clock later
+  fast_xlat: process(req, fc, rw, addr_log, tc_en, mmudis, ttr0_match_comb, ttr1_match_comb,
+                     atc_flush_req, fault_reg, walker_fault, walker_fault_ack_pending,
+                     translation_pending, wstate, pload_active, xlat_cfg_seq_seen, xlat_cfg_seq,
+                     fs_valid, fs_fc, fs_log, fs_phys, fs_ci, fs_wp, fs_wr_ok, fs_user_ok,
+                     fs_page_mask)
+    variable ok    : std_logic;
+    variable any   : std_logic;
+    variable quiet : std_logic;
+    variable sel   : std_logic_vector(31 downto 0);
+    variable phys  : std_logic_vector(31 downto 0);
+    variable ci    : std_logic;
+    variable wp    : std_logic;
+  begin
+    any := '0'; phys := (others => '0'); ci := '0'; wp := '0';
+    for i in 0 to FAST_ENTRIES-1 loop
+      if fs_valid(i) = '1' and fs_fc(i) = fc and
+         (addr_log and fs_page_mask) = fs_log(i) and
+         (rw = '1' or fs_wr_ok(i) = '1') and
+         (fc(2) = '1' or fs_user_ok(i) = '1') then
+        ok := '1';
+      else
+        ok := '0';
+      end if;
+      sel  := (others => ok);
+      any  := any or ok;
+      phys := phys or (fs_phys(i) and sel);
+      ci   := ci or (fs_ci(i) and ok);
+      wp   := wp or (fs_wp(i) and ok);
+    end loop;
+    -- nothing else in flight: the MMU quiet
+    if req = '1' and fc /= "111" and ttr0_match_comb = '0' and ttr1_match_comb = '0' and
+       tc_en = '1' and mmudis = '0' and atc_flush_req = '0' and fault_reg = '0' and
+       walker_fault = '0' and walker_fault_ack_pending = '0' and translation_pending = '0' and
+       wstate = W_IDLE and pload_active = '0' and xlat_cfg_seq_seen = xlat_cfg_seq then
+      quiet := '1';
+    else
+      quiet := '0';
+    end if;
+    fast_hit  <= any and quiet;
+    fast_phys <= phys or (addr_log and not fs_page_mask);
+    fast_ci   <= ci;
+    fast_wp   <= wp;
+  end process;
+
+  -- the fast set's keeper: loaded from the registered path's hits, emptied whenever an
+  -- ATC entry or the translation context can change
+  fast_set: process(clk, nreset)
+    variable mask    : std_logic_vector(31 downto 0);
+    variable idx     : integer range 0 to ATC_ENTRIES-1;
+    variable victim  : integer range 0 to FAST_ENTRIES-1;
+    variable found   : boolean;
+    variable all_mru : boolean;
+  begin
+    if nreset = '0' then
+      fs_valid     <= (others => '0');
+      fs_mru       <= (others => '0');
+      fs_page_mask <= x"FFFFF000";
+      fs_cfg_seq   <= (others => '0');
+    elsif rising_edge(clk) then
+      mask := std_logic_vector(shift_left(unsigned'(x"FFFFFFFF"), tc_page_shift));
+      fs_page_mask <= mask;
+      fs_cfg_seq   <= xlat_cfg_seq;
+      if wstate /= W_IDLE or walk_req = '1' or atc_flush_req = '1' or pflush_clear_atc = '1' or
+         atc_mbit_inval_req = '1' or fs_cfg_seq /= xlat_cfg_seq or tc_en = '0' or mmudis = '1' or
+         fs_page_mask /= mask then
+        fs_valid <= (others => '0');
+        fs_mru   <= (others => '0');
+      elsif atc_mru_update_req = '1' then
+        idx := atc_mru_update_idx;
+        if atc_valid(idx) = '1' and atc_buserr(idx) = '0' and
+           (atc_log_base(idx) and not mask) = x"00000000" and
+           (atc_phys_base(idx) and not mask) = x"00000000" then
+          found := false; victim := 0;
+          for i in 0 to FAST_ENTRIES-1 loop
+            if fs_valid(i) = '1' and fs_fc(i) = atc_fc(idx) and fs_log(i) = atc_log_base(idx) then
+              victim := i; found := true;
+            end if;
+          end loop;
+          if not found then
+            for i in 0 to FAST_ENTRIES-1 loop
+              if not found and fs_valid(i) = '0' then
+                victim := i; found := true;
+              end if;
+            end loop;
+          end if;
+          if not found then
+            for i in 0 to FAST_ENTRIES-1 loop
+              if not found and fs_mru(i) = '0' then
+                victim := i; found := true;
+              end if;
+            end loop;
+          end if;
+          fs_valid(victim)   <= '1';
+          fs_fc(victim)      <= atc_fc(idx);
+          fs_log(victim)     <= atc_log_base(idx);
+          fs_phys(victim)    <= atc_phys_base(idx);
+          fs_ci(victim)      <= atc_attr(idx)(2);
+          fs_wp(victim)      <= atc_attr(idx)(0);
+          fs_wr_ok(victim)   <= atc_attr(idx)(1) and not atc_attr(idx)(0);
+          fs_user_ok(victim) <= atc_attr(idx)(3);
+          fs_mru(victim)     <= '1';
+          all_mru := true;
+          for i in 0 to FAST_ENTRIES-1 loop
+            if i /= victim and fs_mru(i) = '0' then
+              all_mru := false;
+            end if;
+          end loop;
+          if all_mru then
+            for i in 0 to FAST_ENTRIES-1 loop
+              if i /= victim then
+                fs_mru(i) <= '0';
+              end if;
+            end loop;
+          end if;
+        end if;
+      end if;
+    end if;
+  end process;
+
   -- Output the current translation result.
   -- BUG #129 FIX: Add combinational bypass for identity translation when table
   -- translation is disabled so cache-facing outputs stay in sync with the logical
@@ -1615,6 +1805,7 @@ begin
                    else addr_log when (ttr0_match_comb = '1' or ttr1_match_comb = '1')
                    else addr_log when tc_en = '0'
                    else addr_log when mmudis = '1'  -- MC68030 UM 9.2.3
+                   else fast_phys when fast_hit = '1'  -- the same-clock ATC hit
                    else addr_phys_reg;
   -- BUG #126 V2 FIX: Combinational bypass for cache_inhibit when MMU disabled
   -- Without this, cache_inhibit_reg retains stale value (pmmu_req='0' when MMU off)
@@ -1632,6 +1823,7 @@ begin
                    else ttr1_ci_comb when ttr1_match_comb = '1'
                    else '0' when tc_en = '0'
                    else '0' when mmudis = '1'  -- MC68030 UM 9.2.3
+                   else fast_ci when fast_hit = '1'
                    else cache_inhibit_reg;
   write_protect <= '0' when fc = "111"  -- CPU space never write-protected
                    else (ttr0_wp_comb or ttr1_wp_comb) when (ttr0_match_comb = '1' and ttr1_match_comb = '1')
@@ -1639,6 +1831,7 @@ begin
                    else ttr1_wp_comb when ttr1_match_comb = '1'
                    else '0' when tc_en = '0'
                    else '0' when mmudis = '1'  -- MC68030 UM 9.2.3
+                   else fast_wp when fast_hit = '1'
                    else write_protect_reg;
   -- A latched fault describes one bus transfer. Once the CPU starts exception
   -- stacking, the logical address/FC/RW tuple changes and the old fault must
@@ -1699,6 +1892,7 @@ begin
       saved_fc <= (others => '0');
       saved_is_insn <= '0';
       saved_rw <= '0';
+      saved_wacc <= '0';
       req_prev <= '0';
       translation_pending <= '0';
       walk_req <= '0';
@@ -1994,8 +2188,8 @@ begin
               translated_cfg_seq <= xlat_cfg_seq;
               cache_inhibit_reg <= '1';
               write_protect_reg <= '1';
-            elsif rw = '0' and atc_attr(hit_idx)(0) = '1' then
-              -- Write to write-protected page - generate fault (rw='0' is WRITE)
+            elsif (rw = '0' or rmw = '1') and atc_attr(hit_idx)(0) = '1' then
+              -- Write (or a read-modify-write's read) to a write-protected page - generate fault
               status_tmp := encode_mmusr_fault(
                 bus_error => '0',
                 limit_violation => '0',
@@ -2118,6 +2312,7 @@ begin
               saved_fc <= fc;
               saved_is_insn <= is_insn;
               saved_rw <= rw;
+              saved_wacc <= (not rw) or rmw;
               walk_req <= '1';
               translation_pending <= '1';
             else
@@ -2137,7 +2332,10 @@ begin
         
       end if; -- req = '1'
       -- Handle PTEST requests - perform translation and update MMUSR
-      if ptest_active = '1' then
+      -- ptest_done is observed by the register process one edge later.  Without
+      -- this guard, level-0/TTR cases (which have no translation_pending phase)
+      -- regenerate the same MMUSR update on that intervening edge.
+      if ptest_active = '1' and ptest_done = '0' then
         -- PTEST request active - perform translation to test page (update MMUSR, don't cache)
         -- synthesis translate_off
         -- report "PTEST_HANDLER: active=1 tc_en=" & std_logic'image(tc_en) &
@@ -2203,8 +2401,12 @@ begin
             ptest_done <= '1';  -- BUG FIX: Signal PTEST completion after TTR1 match
           elsif ptest_level = "000" then
             -- BUG #413: PTEST level=0 - ATC-only search (no table walk)
-            -- Per MC68030 spec and WinUAE mmu030_ptest_atc_search():
-            -- Search ATC for matching entry, report status in MMUSR
+            -- Search ATC for matching entry, report status in MMUSR.
+            -- WinUAE's mmu030_ptest_atc_search() compares the raw EA against
+            -- the page-masked ATC tag, but its ATC fill and PFLUSH/PLOAD page
+            -- paths all treat tags as page-granular. Keep this compare aligned
+            -- to the cached tag so level-0 PTEST tests page residency, not byte
+            -- equality with the page base.
             hit := '0';
             for i in 0 to ATC_ENTRIES-1 loop
               if atc_valid(i) = '1' then
@@ -2219,8 +2421,19 @@ begin
             if hit = '1' then
               -- ATC hit - report entry status in MMUSR
               if atc_buserr(hit_idx) = '1' then
-                -- Cached fault entry: report the original MMUSR fault class.
-                mmusr_update_value <= x"0000" & atc_fault_status(hit_idx);
+                -- Cached fault entry: WinUAE's level-0 PTEST derives B|I from
+                -- the ATC bus_error bit, then still exposes the cached W/M
+                -- attributes. Preserve those from the original walker status.
+                mmusr_update_value <= encode_mmusr_fault(
+                  bus_error => '1',
+                  limit_violation => '0',
+                  supervisor_violation => '0',
+                  write_protect => atc_fault_status(hit_idx)(11),
+                  invalid => '1',
+                  modified => atc_fault_status(hit_idx)(9),
+                  transparent => '0',
+                  level => "000"
+                );
               else
                 -- Normal ATC hit - report WP and M from ATC attributes.
                 -- MC68030 UM 9.7.4 Table 9-3 (line 15636): for PTEST Level 0
@@ -2234,13 +2447,15 @@ begin
                 );
               end if;
             else
-              -- PTEST level 0 ATC miss: report B=1/N=0 per 68030 reference.
+              -- PTEST level 0 ATC miss: WinUAE (cpummu30.cpp) reports I=1, not B=1,
+              -- for a level-0 ATC miss (no table walk is performed at level 0, so
+              -- this is "no cached translation found", i.e. Invalid, not Bus Error).
               mmusr_update_value <= encode_mmusr_fault(
-                bus_error => '1',
+                bus_error => '0',
                 limit_violation => '0',
                 supervisor_violation => '0',
                 write_protect => '0',
-                invalid => '0',
+                invalid => '1',
                 modified => '0',
                 transparent => '0',
                 level => "000"
@@ -2259,6 +2474,7 @@ begin
             saved_fc <= ptest_fc;
             saved_is_insn <= '0';
             saved_rw <= ptest_rw;  -- BUG #17 FIX: PTEST R/W from brief(9): 0=PTESTW(write), 1=PTESTR(read)
+            saved_wacc <= not ptest_rw;
             walk_req <= '1';
             translation_pending <= '1';
             instr_walk_pending <= '1';  -- BUG #396: Mark walk as PTEST-initiated
@@ -2300,6 +2516,7 @@ begin
           saved_fc <= pload_fc;
           saved_is_insn <= '0';
           saved_rw <= pload_rw;
+          saved_wacc <= not pload_rw;
           walk_req <= '1';
           translation_pending <= '1';
           instr_walk_pending <= '1';
@@ -2410,8 +2627,8 @@ begin
               end if;
             -- Walker filled ATC successfully - check access violations for the original request
             -- BUG #17 FIX: saved_rw='0' is WRITE, saved_rw='1' is READ
-            elsif saved_rw = '0' and atc_attr(hit_idx)(0) = '1' then
-              -- Write to write-protected page - generate fault
+            elsif saved_wacc = '1' and atc_attr(hit_idx)(0) = '1' then
+              -- Write (or a read-modify-write's read) to write-protected page - generate fault
               status_tmp := encode_mmusr_fault(
                 bus_error => '0',
                 limit_violation => '0',
@@ -2655,6 +2872,12 @@ begin
       walk_limit_value <= (others => '0');
       walk_is_root_pointer <= '0';  -- Root pointer DT=01 flag
       walker_timeout_counter <= 0;  -- BUG #387: Reset timeout counter
+      debug_timeout_seen <= '0';
+      debug_timeout_mem_addr <= (others => '0');
+      debug_timeout_mem_wdat <= (others => '0');
+      debug_timeout_mem_we <= '0';
+      debug_timeout_wstate <= (others => '0');
+      debug_timeout_count <= (others => '0');
       xlat_cfg_seq_walk_seen <= (others => '0');
       ptr1_desc_addr_reg <= (others => '0');
       ptr1_desc_data_reg <= (others => '0');
@@ -2701,6 +2924,28 @@ begin
         -- Check for timeout condition BEFORE case statement to prevent override
         if walker_timeout_counter >= WALKER_TIMEOUT_CYCLES and mem_req = '1' then
           -- Timeout exceeded - force bus error fault and transition to W_FAULT
+          if debug_timeout_seen = '0' then
+            debug_timeout_seen <= '1';
+            if wstate = W_ROOT_LOW or wstate = W_PTR1_LOW or
+               wstate = W_PTR2_LOW or wstate = W_PTR3_LOW or
+               wstate = W_PTR4_LOW then
+              debug_timeout_mem_addr <= std_logic_vector(unsigned(desc_addr_reg) + 4);
+            elsif wstate = W_INDIRECT then
+              debug_timeout_mem_addr <= indirect_addr;
+            elsif wstate = W_INDIRECT_LOW then
+              debug_timeout_mem_addr <= std_logic_vector(unsigned(indirect_addr) + 4);
+            else
+              debug_timeout_mem_addr <= desc_addr_reg;
+            end if;
+            debug_timeout_mem_wdat <= desc_update_data;
+            if wstate = W_TABLE_UPDATE or wstate = W_UPDATE_DESC then
+              debug_timeout_mem_we <= '1';
+            else
+              debug_timeout_mem_we <= '0';
+            end if;
+            debug_timeout_wstate <= std_logic_vector(to_unsigned(walk_state_t'pos(wstate), 5));
+            debug_timeout_count <= std_logic_vector(to_unsigned(walker_timeout_counter, 16));
+          end if;
           walk_fault <= '1';
           walker_fault <= '1';
           walker_fault_status <= encode_mmusr_fault(
@@ -4247,7 +4492,7 @@ begin
             -- unused_offset = addr AND (effective_mask XOR page_mask)
             -- effective_mask zeros bits below effective_shift, page_mask zeros bits below page_shift
             -- XOR gives bits BETWEEN page_shift and effective_shift (the skipped index fields)
-            early_term_desc_addr := align_addr(saved_addr_log, calc_effective_page_shift(tc_page_shift, walk_level, tc_idx_bits, tc_fcl));
+            early_term_desc_addr := align_addr(saved_addr_log, calc_effective_page_shift(tc_page_shift, walk_level, tc_idx_bits, tc_fcl, walk_is_root_pointer));
             early_term_page_addr := align_addr(saved_addr_log, tc_page_shift);
             -- The offset to add = page-aligned addr - effective-aligned addr
             -- This extracts exactly the bits between tc_page_shift and effective_shift
@@ -4750,17 +4995,26 @@ begin
     end if;
   end process;
   -- Walker busy indication - not busy if MMU disabled or TTR hit
-  process(wstate, addr_log, fc, rw, rmw, is_insn, TT0, TT1, tc_en, translation_pending, walker_fault, walker_completed, walker_fault_ack_pending, translated_addr, translated_fc, translated_rw, translated_cfg_seq, xlat_cfg_seq, req, fault_reg, fault_current_req_match, pload_active, ptest_update_mmusr, ptest_active, ptest_walk_pending, ptest_desc_return_pending, mmusr_update_req)
+  process(wstate, addr_log, fc, rw, rmw, is_insn, TT0, TT1, tc_en, translation_pending, walker_fault, walker_completed, walker_fault_ack_pending, translated_addr, translated_fc, translated_rw, translated_cfg_seq, xlat_cfg_seq, req, fault_reg, fault_current_req_match, pload_active, pflush_active, ptest_update_mmusr, ptest_active, ptest_walk_pending, ptest_desc_return_pending, mmusr_update_req, tc_config_check_pending, tc_config_valid, fast_hit)
     variable tmatch0, tmatch1 : std_logic;
     variable dummy_ci, dummy_wp : std_logic;
   begin
     -- Normal CPU translation is idle when TC.E is clear, but PTEST/PLOAD can
     -- still perform manual table searches with TC.E=0.
-    if ptest_update_mmusr = '1' or ptest_active = '1' or ptest_desc_return_pending = '1' or mmusr_update_req = '1' then
-      -- Hold the CPU while a PTEST command is being accepted/processed. Without
-      -- this, the A-bit writeback can sample stale desc_addr_reg before the
-      -- table search starts. Also hold until the resulting MMUSR update has
-      -- been committed so a following PMOVE MMUSR cannot read the old value.
+    if ptest_update_mmusr = '1' or ptest_active = '1' or ptest_desc_return_pending = '1' or
+       mmusr_update_req = '1' or pflush_active = '1' then
+      -- Hold the CPU while PTEST is accepted/processed and while PFLUSH waits
+      -- for its ATC invalidation edge. This also keeps a following PMOVE MMUSR
+      -- from observing the old PTEST result.
+      busy <= '1';
+    elsif tc_config_check_pending = '1' and tc_config_valid = '0' then
+      -- BUG #465 FIX: a TC image with E=1 is in its one-cycle validation
+      -- pipeline (tc_config_valid dropped at the write edge, restored one
+      -- clock later). tc_en is still 0, so without this branch the MMU
+      -- reported not-busy and a fast beat starting in that clock (e.g. an
+      -- I-cache-hit fetch) completed with an IDENTITY translation instead of
+      -- the just-enabled tables. Hold busy for the validation cycle; real
+      -- hardware translates the first bus cycle after PMOVE completes.
       busy <= '1';
     elsif tc_en = '0' and pload_active = '0' and ptest_walk_pending = '0'
        and translation_pending = '0' and wstate = W_IDLE then
@@ -4794,7 +5048,7 @@ begin
       -- completes, busy='1' persists (addr mismatch) and fault_reg clears (new
       -- translation for new addr) -> permanent deadlock, berr never dispatched.
       if (pload_active = '0' and
-          (tmatch0 = '1' or tmatch1 = '1' or
+          (tmatch0 = '1' or tmatch1 = '1' or fast_hit = '1' or   -- a clean ATC hit, this clock
           (fault_reg = '1' and translated_cfg_seq = xlat_cfg_seq and fault_current_req_match = '1') or
           (translation_pending = '0' and wstate = W_IDLE and walker_fault = '0' and walker_fault_ack_pending = '0' and
            (req = '0' or (translated_addr = addr_log and translated_fc = fc and translated_rw = rw and translated_cfg_seq = xlat_cfg_seq))))) then

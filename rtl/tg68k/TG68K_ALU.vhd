@@ -68,6 +68,7 @@ generic(
 		bf_width					: in std_logic_vector(5 downto 0);
 		bf_ffo_offset			: in std_logic_vector(31 downto 0);
 		bf_loffset				: in std_logic_vector(4 downto 0);
+		beat_step				: in std_logic_vector(2 downto 0) := "010";	-- the address step to the operand's next beat
 
 		-- BUG #397: Restore CCR on RTE format error
 		restore_ccr				: in std_logic := '0';
@@ -632,7 +633,7 @@ PROCESS (OP2out, reg_QB, opcode, OP1out, OP1in, exe_datatype, addsub_q, execOPC,
 -- addsub
 -----------------------------------------------------------------------------
 PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype, exec, addsub_a, addsub_b, opaddsub,
-	     notaddsub_b, add_result, c_in, sndOPC, non_aligned, check_aligned)
+	     notaddsub_b, add_result, c_in, sndOPC, non_aligned, check_aligned, beat_step)
 	BEGIN
 		addsub_a <= OP1out;
 		IF exec(get_bfoffset)='1' THEN	
@@ -685,6 +686,9 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 					ELSE
 						addsub_b <= "00000000000000000000000000000100";
 					END IF;
+			ELSIF long_start='1' THEN
+				-- the step to the operand's next beat: the bytes this one moved
+				addsub_b <= "00000000000000000000000000000" & beat_step;
 			ELSE
 				addsub_b <= "00000000000000000000000000000010";
 			END IF;
@@ -695,20 +699,22 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 			opaddsub <= exec(addsub);
 		END IF;
 
-		-- patch for un-aligned movem --mikej
-		if exec(movem_action)='1' OR check_aligned='1' then
-		  if (movem_presub = '0') then -- up
-			if (non_aligned = '1') and (long_start = '0') then -- hold
-			  addsub_b <= (others => '0');
+		-- MOVEM's step to the next register, on a register's last beat: up, the bytes that beat moved;
+		-- predecrement, back over them and over one more operand (the 32-bit port moves a long in one beat)
+		if exec(movem_action)='1' then
+		  if long_start = '0' then
+			if movem_presub = '0' then
+			  addsub_b <= "00000000000000000000000000000" & beat_step;
+			elsif exe_datatype = "10" then
+			  addsub_b <= "00000000000000000000000000001000" - ("00000000000000000000000000000" & beat_step);
+			else
+			  addsub_b <= "00000000000000000000000000000100" - ("00000000000000000000000000000" & beat_step);
 			end if;
-		  else
-			if (non_aligned = '1') and (long_start = '0') then
-			  if (exe_datatype = "10") then
-				addsub_b <= "00000000000000000000000000001000";
-			  else
-				addsub_b <= "00000000000000000000000000000100";
-			  end if;
-			end if;
+		  end if;
+		-- CHK2/CMP2: from the lower bound's last beat to the upper bound, the bytes that beat moved
+		elsif check_aligned='1' then
+		  if long_start = '0' then
+			addsub_b <= "00000000000000000000000000000" & beat_step;
 		  end if;
 		end if;
 
@@ -1404,15 +1410,17 @@ PROCESS (clk, Reset, exe_opcode, exe_datatype, Flags, last_data_read, OP2out, OP
 				ELSIF Z_error='1' THEN
 					IF micro_state = trap0 THEN
 						IF CPU(1)='1' THEN
-							IF div_word_latched='1' THEN
-								IF div_signed_latched='0' THEN
-									Flags(3 downto 0) <= divu_divzero_flags_68020(div_dividend_latched(47 downto 16), true);
-								ELSE
-									Flags(3 downto 0) <= divs_divzero_flags_68020(Flags(3 downto 0));
-								END IF;
-							ELSIF div_signed_latched='0' THEN
-								Flags(3 downto 0) <= divu_divzero_flags_68020(div_dividend_latched(31 downto 0), false);
-							ELSE
+							-- MC68030: real silicon leaves the CCR COMPLETELY UNCHANGED on an
+							-- UNSIGNED divide-by-zero. Adjudicated on a Macintosh IIcx
+							-- (SingleStepTests maciicx_cpu_2026-06-13, re-read 2026-08-15): all
+							-- four zero-divide rows preserve the pre-trap CCR, including
+							-- DIVU.L with a NONZERO dividend (D0=$100 -> CCR stays $04), which
+							-- refutes the WinUAE dividend-derived N/Z + V=1 model this block
+							-- used to apply (divu_divzero_flags_68020, kept above for
+							-- reference). Musashi/MAME agree (flags untouched). DIVS keeps the
+							-- WinUAE forced N=0/Z=1/C=0/V-kept model - indistinguishable from
+							-- "unchanged" on every silicon row captured so far.
+							IF div_signed_latched='1' THEN
 								Flags(3 downto 0) <= divs_divzero_flags_68020(Flags(3 downto 0));
 							END IF;
 						ELSE

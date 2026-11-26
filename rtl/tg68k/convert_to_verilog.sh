@@ -8,10 +8,7 @@
 # compiles the generated .v (see verilator/Makefile). After ANY edit to the VHDL,
 # run this script and rebuild the Verilator sim so both toolchains stay in sync.
 #
-# This is the TG68K.C 030_mmu branch (MC68030 mode, CPU="10"): full PMMU +
-# on-chip cache control. lastOpcBit=103, MOVES with SFC/DFC. Do NOT replace the
-# VHDL with upstream MacPlus/68000 originals — that drops 030 + MOVES support the
-# Mac LC II boot ROM relies on and desyncs sim from FPGA (see bootprogress.md).
+# Use the kernel's default DATA_WIDTH=16, as in the Quartus bus wrapper.
 #
 # Requires ghdl (tested with GHDL 6.0.0 / LLVM). The ghdl synth output is the
 # whole kernel hierarchy with the ALU and PMMU_030 inlined as submodules, so the
@@ -39,16 +36,15 @@ ghdl -a $GHDL_FLAGS TG68K_Cache_030.vhd
 ghdl -a $GHDL_FLAGS TG68KdotC_Kernel.vhd
 
 echo "=== Synthesizing TG68KdotC_Kernel -> TG68KdotC_Kernel.v ==="
-ghdl synth $GHDL_FLAGS --latches --out=verilog TG68KdotC_Kernel > TG68KdotC_Kernel.v.tmp
-mv TG68KdotC_Kernel.v.tmp TG68KdotC_Kernel.v
+ghdl synth $GHDL_FLAGS --latches --out=verilog TG68KdotC_Kernel > "$WORK/TG68KdotC_Kernel.v"
 
 # The 68030 on-chip I/D cache is a standalone leaf (no submodules), so it is
 # synthesized on its own rather than inlined into the kernel hierarchy (the
 # kernel does not instantiate it — the Mac bus wrapper tg68k.v does). Quartus
 # compiles the .vhd directly (TG68K.qip); Verilator compiles this generated .v.
 echo "=== Synthesizing TG68K_Cache_030 -> TG68K_Cache_030.v ==="
-ghdl synth $GHDL_FLAGS --latches --out=verilog TG68K_Cache_030 > TG68K_Cache_030.v.tmp
-mv TG68K_Cache_030.v.tmp TG68K_Cache_030.v
+ghdl synth $GHDL_FLAGS --latches --out=verilog TG68K_Cache_030 > "$WORK/TG68K_Cache_030.v"
+mv "$WORK/TG68KdotC_Kernel.v" "$WORK/TG68K_Cache_030.v" .
 
 echo "=== Done. Kernel lines: $(wc -l < TG68KdotC_Kernel.v); Cache lines: $(wc -l < TG68K_Cache_030.v) ==="
 echo "Now rebuild the sim: (cd ../../verilator && make clean && make)"

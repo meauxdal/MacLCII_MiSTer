@@ -36,7 +36,17 @@ package TG68K_Pack is
                           pmove_dn_hi, pmove_dn_lo, pmmu_dn_read_wait,
                           pmmu_ld_nn, pmmu_ld_dAn1, pmmu_ld_AnXn1, pmmu_ld_AnXn2, pmmu_ld_229_1, pmmu_ld_229_2, pmmu_ld_229_3, pmmu_ld_229_4,
                           berr1, berr2, berr3, berr4, berr5, berr6, berr7, berr8, berr_fill, trace_stk_grp2,
-                          mul1, mul2, mul_end1,  mul_end2, div1, div2, div3, div4, div_end1, div_end2, rte_mmu_replay);
+                          mul1, mul2, mul_end1,  mul_end2, div1, div2, div3, div4, div_end1, div_end2, rte_mmu_replay, rte_mmu_replay_sync,
+                          -- the MC68882's coprocessor interface
+                          cp_decode, cp_rsp, cp_rspw, cp_dsp, cp_pcw, cp_xa, cp_done, cp_bcc,
+                          cp_tsr, cp_eat, cp_abf, cp_prea, cp_extw, cp_ea1, cp_extw2, cp_xfr, cp_mrdw,
+                          cp_fbd, cp_fx, cp_fmi, cp_fy, cp_fod,   -- the full extension format's EA
+                          cp_ow, cp_oww, cp_ordw, cp_mw, cp_mww, cp_rdreg, cp_imf, cp_imw, cp_rsel,
+                          cp_rselw, cp_mmreg, cp_fin,
+                          cp_fmtw, cp_fmt, cp_ferr, cp_ssea, cp_sfw, cp_rfr, cp_rfw, cp_rfww,
+                          cp_cond, cp_dlw, cp_db, cp_tsk, cp_trp, cp_sccd,
+                          cp9a, cp9b, cp9c, cp_rte, cp_rtef, cp_irq,
+                          cp_bf, cp_rsm, cp_rsm2);
 	
 	constant opcMOVE				: integer := 0; --
 	constant opcMOVEQ				: integer := 1; --
@@ -189,6 +199,7 @@ package TG68K_Pack is
 		bf_width					: in std_logic_vector(5 downto 0);
 		bf_ffo_offset			: in std_logic_vector(31 downto 0);
 		bf_loffset				: in std_logic_vector(4 downto 0);
+		beat_step				: in std_logic_vector(2 downto 0) := "010";
 
 		-- BUG #397: Restore CCR on RTE format error
 		restore_ccr				: in std_logic := '0';
