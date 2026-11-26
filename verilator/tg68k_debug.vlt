@@ -1,4 +1,7 @@
 `verilator_config
+public_flat_rd -module "emu" -var "cpuFC"
+public_flat_rd -module "via6522" -var "cb2_i"
+
 // Expose the cmp's memory-operand latch (ea_data) + the stale last-read source so
 // the sim can verify whether cmp.b of an indexed I/O read uses a stale operand.
 public_flat_rd -module "TG68KdotC_Kernel" -var "ea_data"
