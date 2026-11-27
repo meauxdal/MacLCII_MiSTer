@@ -566,7 +566,7 @@ module ncr5380
 		genvar i;
 		for (i = 0; i < DEVS; i = i + 1) begin : target
 			// connect a target
-			scsi #(.ID(3'd6 - i[2:0])) target
+			scsi #(.ID(i[2:0])) target
 			(
 				.clk    ( clk ),
 				.rst    ( scsi_rst ),

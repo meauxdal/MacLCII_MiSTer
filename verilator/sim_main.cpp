@@ -1192,9 +1192,9 @@ int main(int argc, char** argv, char** env) {
 			verbose_diag = true;
 			printf("Verbose bring-up diagnostics enabled\n");
 		} else if (strcmp(argv[i], "--scsi0") == 0 && i + 1 < argc) {
-			scsi_disk_files[0] = argv[++i];   // SCSI-6 (.img/.vhd) -> block device
+			scsi_disk_files[0] = argv[++i];
 		} else if (strcmp(argv[i], "--scsi1") == 0 && i + 1 < argc) {
-			scsi_disk_files[1] = argv[++i];   // SCSI-5
+			scsi_disk_files[1] = argv[++i];
 		} else if (strcmp(argv[i], "--floppy0") == 0 && i + 1 < argc) {
 			floppy_disk_files[0] = argv[++i]; // primary floppy (.dsk) -> SDRAM download
 		} else if (strcmp(argv[i], "--floppy1") == 0 && i + 1 < argc) {

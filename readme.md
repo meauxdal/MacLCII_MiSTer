@@ -16,7 +16,7 @@ the Egret (HC05) system controller, and the LC's other peripherals.
 
 - Boots **Mac OS 6.0.8**
 - **68020 CPU** via TG68K (with core-specific tweaks), running at the LC's native ~15.67 MHz
-- **SCSI hard disk** on ID 6 (read/write, boot). Multiple drives untested.
+- **SCSI hard disk** read/write and boot were verified with the former ID 6 mapping.
 - **Display:** 512×384 (12" RGB) or 640×480 (VGA), **1bpp and 2bpp black & white only**
 - **Memory:** 2 MB or 10 MB configurations
 - **PRAM/NVRAM:** save on entering the OSD, automatic load at core start, load a new selection on reset,
@@ -48,8 +48,8 @@ a reset/reload.
 
 The on-screen display exposes two SCSI slots:
 
-- **Mount SCSI-6** — primary drive (ID 6), the usual boot device
-- **Mount SCSI-5** — secondary drive (ID 5)
+- **SCSI disk (ID 0)** — primary drive
+- **SCSI disk (ID 1)** — secondary drive
 
 Images use a raw SCSI format (same as the SCSI2SD project, documented
 [here](http://www.codesrc.com/mediawiki/index.php?title=HFSFromScratch)) with a `.vhd`,
