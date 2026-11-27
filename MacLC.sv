@@ -56,32 +56,26 @@ module emu
 	`include "build_id.v"
 	localparam CONF_STR = {
 		"MacLCii;UART57600:115200;",
-		// Layout follows MacLC_MiSTer (computer-core OSD standard). Status
-		// bits are unchanged from the flat layout, so saved .CFG files apply.
-		"SC0,IMGVHDHDA,Pri. disk (ID 6);",
-		"SC1,IMGVHDHDA,Disk (ID 5);",
 		"F1,DSKIMG,Floppy 1;",
 		"F2,DSKIMG,Floppy 2;",
+		"SC0,IMGVHDHDA,SCSI disk (ID 6);",
+		"SC1,IMGVHDHDA,SCSI disk (ID 5);",
 		"-;",
 		"O23,Memory,4 MB,2 MB,10 MB;",
 		"-;",
-		"P1,Machine;",
 		"P2,Video;",
 		"P3,Advanced;",
 		"-;",
 		"h0-,Changes pending;",
 		"R0,Apply and reset;",
 
-		"P1R5,Interrupt (NMI);",
-		"P1-;",
-		"P1R6,Clear PRAM and reset;",
-
-		// Aspect ratio and scale only steer the scaler, so they act at once.
-		"P2OA,Monitor,640x480 VGA,512x384 12in;",
+		"P2OA,Monitor,640x480 VGA,512x384 12-inch;",
 		"P2O78,Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 		"P2OCD,Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 
 		"P3SC2,NVR,PRAM image;",
+		"P3R6,Clear PRAM and reset;",
+		"P3R5,Interrupt (NMI);",
 		"P3-;",
 		"P3OE,Swap Alt/Win keys,No,Yes;",
 		"V,v",`BUILD_DATE
@@ -120,7 +114,8 @@ module emu
 
 	localparam [1:0] status_cpu = 2'b10; // 68020
 	reg       n_reset = 0;
-	reg       pram_force_reset = 1'b0;  // "Reset PRAM & Core" -> system reset pulse
+	reg       pram_force_reset = 1'b0;
+	reg       pram_mount_deferred = 1'b0;
 	wire      egret_reset_680x0_w;      // Egret HC05 holding 68k in reset (#3 probe)
 	// Mac LC always runs at C15M (~15.67 MHz) - use 16 MHz clock enables
 	always @(posedge clk_sys) begin
@@ -158,7 +153,7 @@ module emu
 	always @(posedge clk_sys) if (~n_reset) cfg <= status;
 	// Settings that wait for reset: memory (3:2) and monitor (10).
 	localparam [31:0] CFG_MASK = 32'h0000040C;
-	wire osd_pending = |((status ^ cfg) & CFG_MASK);
+	wire osd_pending = |((status ^ cfg) & CFG_MASK) | pram_mount_deferred;
 
 	///////////////////////////////////////////////////
 
@@ -213,9 +208,9 @@ module emu
 
 	// =====================================================================
 	// PRAM persistence (NVRAM) — autosave to a mounted save image (slot 2).
-	//   load  : when the PRAM image mounts (img_mounted[VD_PRAM], size>0)
+	//   load  : at startup or on reset after an OSD selection
 	//   flush : when the OSD opens and PRAM changed since the last save
-	//   R6    : "Reset PRAM & Core" — zero PRAM, flush zeros, reboot the machine
+	//   R6    : clear PRAM, flush zeros, reset the machine
 	// One 512-byte sector at LBA 0 holds the 256 PRAM bytes (rest padded). The
 	// Egret owns the canonical pram[]; we shuttle it through pram_buf via the
 	// pram_load_*/pram_save_* ports (see egret_wrapper.sv). SD handshake mirrors
@@ -238,36 +233,56 @@ module emu
 	        ? {pram_buf[{sd_buff_addr[6:0],1'b1}], pram_buf[{sd_buff_addr[6:0],1'b0}]}
 	        : 16'h0000;
 
-	reg        pram_ena;                        // a save image is mounted (size>0)
+	reg        pram_image_mounted;
+	reg        pram_ena;                        // selected image can be saved
 	reg        pram_dirty;                      // PRAM changed since last save
 	reg        pram_rst_after;                  // pulse reset after the current save
 	reg        pram_load_pending, pram_flush_pending, pram_clr_pending;
+	reg        pram_load_stale;
 	reg        old_pack, old_osd, old_mnt2, old_rstpram;
+	reg [25:0] osd_recent;
+	reg        pram_session_started;
 	reg        pram_ready;        // -> Egret: pram[] loaded (or no image / timed out)
-	reg [31:0] pram_rdy_cnt;      // ready backstop so a missing image never hangs boot
+	reg [31:0] pram_rdy_cnt;
+
+	wire       pram_mount = img_mounted[VD_PRAM] && !old_mnt2;
+	wire       pram_osd_mount = (pram_ready || pram_session_started) &&
+	                             (OSD_STATUS || osd_recent != 0);
+	localparam [31:0] PRAM_STARTUP_TIMEOUT = 32'd3_900_000_000; // 60 s at 65 MHz
+	localparam [31:0] PRAM_APPLY_TIMEOUT = 32'd195_000_000;     // 3 s at 65 MHz
 
 	localparam [3:0] P_IDLE=0, P_LD_RD=1, P_LD_DAT=2, P_LD_CPY=3,
-	                 P_FILL=4, P_SV_WR=5, P_SV_DAT=6, P_CLR=7, P_RST=8;
+	                 P_FILL=4, P_SV_WR=5, P_SV_DAT=6, P_CLR=7, P_RST=8, P_LD_DONE=9;
 	reg  [3:0] pst;
 	reg  [8:0] pcnt;
 	reg  [6:0] rst_hold;
+	wire       pram_copying = pst == P_LD_CPY || pst == P_LD_DONE;
+	wire       pram_apply_timed_out = pram_session_started && !pram_ready &&
+	                                  !pram_copying && pram_rdy_cnt >= PRAM_APPLY_TIMEOUT;
 
 	always @(posedge clk_sys) begin
 		if (~pll_locked_s) begin
 			pst <= P_IDLE; pram_rd <= 0; pram_wr_req <= 0; pram_load_wr <= 0;
-			pram_ena <= 0; pram_dirty <= 0; pram_force_reset <= 0; pram_rst_after <= 0;
+			pram_image_mounted <= 0; pram_ena <= 0; pram_dirty <= 0;
+			pram_force_reset <= 0; pram_rst_after <= 0;
 			pram_load_pending <= 0; pram_flush_pending <= 0; pram_clr_pending <= 0;
+			pram_mount_deferred <= 0; pram_load_stale <= 0; osd_recent <= 0;
 			old_pack <= 0; old_osd <= 0; old_mnt2 <= 0; old_rstpram <= 0; rst_hold <= 0;
-			pram_ready <= 0; pram_rdy_cnt <= 0;
+			pram_ready <= 0; pram_session_started <= 0; pram_rdy_cnt <= 0;
 		end else begin
 			old_pack    <= pram_ack;
 			old_osd     <= OSD_STATUS;
 			old_mnt2    <= img_mounted[VD_PRAM];
 			old_rstpram <= status[6];
 			pram_load_wr <= 1'b0;                  // default low; pulsed in copy/clear
+			if (pram_ready) pram_session_started <= 1'b1;
+			// Main closes the OSD just before reporting a file selection.
+			if (OSD_STATUS) osd_recent <= 26'd65_000_000;
+			else if (osd_recent != 0) osd_recent <= osd_recent - 1'b1;
 
 			// PRAM SD-read capture (only while HPS services our slot)
-			if (pram_ack && sd_buff_wr && sd_buff_addr < 8'd128) begin
+			if ((pst == P_LD_RD || pst == P_LD_DAT) &&
+			    pram_ack && sd_buff_wr && sd_buff_addr < 8'd128) begin
 				pram_buf[{sd_buff_addr[6:0],1'b0}] <= sd_buff_dout[7:0];
 				pram_buf[{sd_buff_addr[6:0],1'b1}] <= sd_buff_dout[15:8];
 			end
@@ -275,29 +290,38 @@ module emu
 			// firmware PRAM writes mark the image dirty
 			if (pram_wr_stb) pram_dirty <= 1'b1;
 
-			// event latches
-			if (img_mounted[VD_PRAM] && !old_mnt2) begin
-				pram_ena <= (img_size != 0);
-				if (img_size != 0) pram_load_pending <= 1'b1;  // load runs -> P_LD_CPY sets pram_ready
-				else               pram_ready        <= 1'b1;  // no image: release the boot-copy now
-			end
-			if (OSD_STATUS && !old_osd && pram_dirty && pram_ena) pram_flush_pending <= 1'b1;
-			if (status[6] && !old_rstpram) pram_clr_pending <= 1'b1;
-
-			// PRAM-ready gate. The Egret's boot-copy seeds the 68k's working PRAM from
-			// pram[] the instant this asserts (and the 68k is held in reset until then),
-			// so it must NOT assert until the slot-2 mount status is known: a real image
-			// releases it via the load FSM (P_LD_CPY); a no-image (size==0) report
-			// releases it in the mount handler above. MiSTer's auto-mount of the save
-			// image can take many seconds, so we do NOT use a short timeout: the OLD
-			// blind ~1.5s gate (mislabelled "3s @ 32MHz"; clk_sys is ~65MHz) fired before
-			// the mount and seeded the all-zero default -> ROM InitUtil wiped PRAM every
-			// boot. This long backstop only covers the impossible "no mount status ever"
-			// case so boot can't hang (~65MHz: 3.9e9 cyc ~= 60s).
-			if (!pram_ready) begin
-				if (pram_rdy_cnt >= 32'd3_900_000_000) pram_ready <= 1'b1;
+			// Hold Egret's boot copy until the full sector is in PRAM.
+			if (!pram_ready && !pram_copying) begin
+				if (pram_apply_timed_out) begin
+					pram_ready <= 1'b1;
+					pram_load_pending <= 1'b0;
+					pram_load_stale <= 1'b1;
+				end else if (pram_rdy_cnt >= PRAM_STARTUP_TIMEOUT) pram_ready <= 1'b1;
 				else pram_rdy_cnt <= pram_rdy_cnt + 1'b1;
 			end
+
+			// Main changes slot ownership immediately. Block saves until the
+			// new image has loaded, or the user explicitly clears it.
+			if (pram_mount) begin
+				pram_image_mounted <= img_size != 0;
+				pram_ena <= 1'b0;
+				pram_flush_pending <= 1'b0;
+				pram_load_stale <= 1'b1;
+				pram_mount_deferred <= img_size != 0 && pram_osd_mount;
+				pram_load_pending <= img_size != 0 && !pram_osd_mount;
+				if ((img_size == 0 || pram_osd_mount) && !pram_copying)
+					pram_ready <= 1'b1;
+			end else begin
+				if (pram_mount_deferred && !n_reset && !pram_clr_pending && !status[6]) begin
+					pram_mount_deferred <= 1'b0;
+					pram_ready <= 1'b0;
+					pram_rdy_cnt <= 0;
+					pram_load_pending <= 1'b1;
+				end
+				if (OSD_STATUS && !old_osd && pram_dirty && pram_ena)
+					pram_flush_pending <= 1'b1;
+			end
+			if (status[6] && !old_rstpram) pram_clr_pending <= 1'b1;
 
 			// hold the reset pulse long enough for the clk8_en_p reset block to latch
 			if (pram_force_reset) begin
@@ -306,56 +330,81 @@ module emu
 			end
 
 			case (pst)
-			P_IDLE: begin
+			P_IDLE: if (!pram_mount && !pram_ack) begin
 				if (pram_clr_pending) begin
+					pram_ena <= pram_image_mounted;
+					pram_mount_deferred <= 1'b0;
+					pram_load_pending <= 1'b0;
+					pram_flush_pending <= 1'b0;
 					pram_clr_pending <= 0; pcnt <= 0; pst <= P_CLR;
-				end else if (pram_load_pending) begin
+				end else if (pram_load_pending && !pram_apply_timed_out) begin
+					pram_load_stale <= 1'b0;
 					pram_load_pending <= 0; pram_rd <= 1'b1; pst <= P_LD_RD;
-				end else if (pram_flush_pending) begin
+				end else if (pram_flush_pending && pram_ena) begin
 					pram_flush_pending <= 0; pram_rst_after <= 0; pcnt <= 0; pst <= P_FILL;
 				end
 			end
 
 			// ---- LOAD: SD sector -> pram_buf -> Egret pram[] ----
-			P_LD_RD:  if (pram_ack) begin pram_rd <= 1'b0; pst <= P_LD_DAT; end
-			P_LD_DAT: if (old_pack && !pram_ack) begin pcnt <= 0; pst <= P_LD_CPY; end
+			P_LD_RD: begin
+				if (pram_ack) begin pram_rd <= 1'b0; pst <= P_LD_DAT; end
+				else if (pram_mount || pram_apply_timed_out) begin pram_rd <= 1'b0; pst <= P_IDLE; end
+			end
+			P_LD_DAT: if (old_pack && !pram_ack) begin
+				pcnt <= 0;
+				pst <= (pram_mount || pram_load_stale || pram_apply_timed_out) ? P_IDLE : P_LD_CPY;
+			end
 			P_LD_CPY: begin
 				pram_load_wr   <= 1'b1;
 				pram_load_addr <= pcnt[7:0];
 				pram_load_data <= pram_buf[pcnt[7:0]];
-				if (pcnt == 9'd255) begin pram_dirty <= 0; pram_ena <= 1; pram_ready <= 1'b1; pst <= P_IDLE; end
+				if (pcnt == 9'd255) pst <= P_LD_DONE;
 				else pcnt <= pcnt + 1'b1;
+			end
+			P_LD_DONE: begin
+				// Egret samples the registered write port one cycle later.
+				pram_dirty <= 1'b0;
+				if (!pram_mount && !pram_load_stale) pram_ena <= 1'b1;
+				if (pram_mount ? (img_size == 0 || pram_osd_mount) : !pram_load_pending)
+					pram_ready <= 1'b1;
+				pst <= P_IDLE;
 			end
 
 			// ---- SAVE: Egret pram[] -> pram_buf -> SD sector ----
 			P_FILL: begin
 				pram_save_addr <= pcnt[7:0];               // addr for capture next cycle
 				if (pcnt != 0) pram_buf[pcnt[7:0] - 8'd1] <= pram_save_data;
-				if (pcnt == 9'd256) pst <= P_SV_WR;
+				if (pram_mount) pst <= P_IDLE;
+				else if (pcnt == 9'd256) pst <= P_SV_WR;
 				else pcnt <= pcnt + 1'b1;
 			end
 			P_SV_WR: begin
-				pram_wr_req <= 1'b1;
+				pram_wr_req <= !pram_mount;
 				if (pram_ack) begin pram_wr_req <= 1'b0; pst <= P_SV_DAT; end
+				else if (pram_mount) begin
+					pst <= pram_rst_after ? P_RST : P_IDLE;
+					pram_rst_after <= 1'b0;
+				end
 			end
 			P_SV_DAT: if (old_pack && !pram_ack) begin
-				pram_dirty <= 0;
+				if (!pram_mount && pram_ena) pram_dirty <= 0;
 				if (pram_rst_after) begin pram_rst_after <= 0; pst <= P_RST; end
 				else pst <= P_IDLE;
 			end
 
-			// ---- Reset PRAM & Core ----
+			// ---- Clear PRAM and reset ----
 			P_CLR: begin                                   // zero Egret pram[] + pram_buf
 				pram_load_wr   <= 1'b1;
 				pram_load_addr <= pcnt[7:0];
 				pram_load_data <= 8'h00;
 				pram_buf[pcnt[7:0]] <= 8'h00;
 				if (pcnt == 9'd255) begin
-					if (pram_ena) begin pram_rst_after <= 1; pst <= P_SV_WR; end
+					if (pram_ena && !pram_mount) begin pram_rst_after <= 1; pst <= P_SV_WR; end
 					else pst <= P_RST;
 				end else pcnt <= pcnt + 1'b1;
 			end
 			P_RST: begin
+				pram_ready <= 1'b1;
 				pram_force_reset <= 1'b1; rst_hold <= 7'd127; pst <= P_IDLE;
 			end
 			default: pst <= P_IDLE;

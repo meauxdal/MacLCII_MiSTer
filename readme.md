@@ -19,7 +19,7 @@ the Egret (HC05) system controller, and the LC's other peripherals.
 - **SCSI hard disk** on ID 6 (read/write, boot). Multiple drives untested.
 - **Display:** 512×384 (12" RGB) or 640×480 (VGA), **1bpp and 2bpp black & white only**
 - **Memory:** 2 MB or 10 MB configurations
-- **PRAM/NVRAM:** save (on entering the OSD), automatic load at core start (or forced load),
+- **PRAM/NVRAM:** save on entering the OSD, automatic load at core start, load a new selection on reset,
   and clear
 - **SCC serial** is wired in and "usable" but not yet doing anything useful
 
@@ -67,7 +67,7 @@ A tool to create hard-disk images (with driver and partition table) is available
 
 ## Floppy disk support
 
-**Not currently working.** The OSD exposes two floppy slots ("Mount Pri/Sec Floppy") and the
+**Not currently working.** The OSD exposes two floppy slots ("Floppy 1" and "Floppy 2") and the
 core accepts raw disk images (`.dsk` / `.img`), but floppy boot/read is not functional at this
 time. Use a SCSI hard-disk image instead.
 
@@ -85,9 +85,9 @@ The Mac LC's parameter RAM (PRAM) — which stores settings such as the monitor 
 the real-time clock — is backed by a persistent NVRAM image:
 
 - **Save:** PRAM is written back when you open the OSD.
-- **Load:** the PRAM image is loaded automatically when the core starts; you can also force a
-  reload via the "Mount PRAM" slot in the OSD.
-- **Clear:** "Reset PRAM & Core" clears PRAM and resets the machine (a fresh, default PRAM).
+- **Load:** the PRAM image is loaded automatically at core start. To switch images while running,
+  select **PRAM image** in Advanced, then choose **Apply and reset**.
+- **Clear:** **Clear PRAM and reset** in Advanced clears PRAM and the selected image, then resets the machine.
 
 A default PRAM image is included as `releases/MacLCii.nvr`.
 
