@@ -51,3 +51,10 @@ The historical LC II RBF and stock ROM are the available hardware comparison. No
 - `MacLC.sv` labels and `rtl/ncr5380.sv` target parameters now use IDs 0/1. HPS image slots, OSD selectors and extensions are preserved. Updated the README and removed stale simulator argument comments.
 - Verification: Verilator 5.032 passed the local `scratch/osd-check/tb_lcii_scsi_ids.sv` selection test. Each mounted slot responded at its assigned ID, unmounted slots stayed idle, and IDs 5/6 did not respond. Icarus stopped at elaboration on two existing bare `always` blocks in the controller. No guest boot or disk I/O was exercised.
 - Next step: when hardware testing is authorized, boot a disposable SCSI image in slot 0 and verify that a second image in slot 1 is visible at ID 1.
+
+## Fit and ALM recovery
+
+- Objective: fit the existing LC II feature set on Cyclone V. MOOF is primarily for early floppy games that depend on the bitstream. The LC II prototype remains parked at `63e0d25` on `codex/lcii-moof`. The active `sweep-lcii` checkout was clean at `e1afd04` during inspection.
+- Observed reports: the Nov. 27 fit failed at 43,530 / 41,910 ALMs. The Nov. 28 13:10 ET fit failed at 43,019 / 41,910, with 4,350 LABs required and 4,191 available. Exact build-input hashes are unverified. The local timing summary predates both failures.
+- Area finding: the later fitter's entity report attributes about 4,410 ALMs to `asc_inst`. The matching map report shows 8,361 registers and zero block-memory bits there. `rtl/asc.sv` stores FIFO A in a 1,024 x 8 register array. Mac LC's `76abb573` moved the corresponding FIFO to M10K with a clocked read and small logic overhead. The later `ebf605e2` byte-lane behavior change is independent of this storage optimization.
+- Next step: if the current retry is still over budget, port only the M10K storage to `rtl/asc.sv` and preserve guest-visible FIFO semantics. Check fill, clear, wrap, simultaneous push/pop, and a first write immediately before a sample tick. Then rerun Quartus, confirm the ASC FIFO maps to M10K, and compare fit and timing. No RTL edit or additional build was made for this assessment.
