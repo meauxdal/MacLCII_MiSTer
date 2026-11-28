@@ -78,6 +78,7 @@ module floppy
 	output reg newByteReady,
 	input insertDisk,
 	input diskSides,
+	input diskTags,
 	output diskEject,
 
 	output motor,
@@ -167,6 +168,8 @@ module floppy
 
 		.side    ( driveSide ),
 		.sides   ( doubleSidedDisk ),
+		.image_tags(diskTags),
+		.image_800k(diskSides),
 		.track   ( driveTrack ),
 
 		.addr    ( gcrReadAddr ),

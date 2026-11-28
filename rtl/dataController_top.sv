@@ -85,6 +85,7 @@ module dataController_top(
 	// misc
 	input [1:0] insertDisk,
 	input [1:0] diskSides,
+	input [1:0] diskTags,
 	input [1:0] diskMFM,    // disk is MFM-format (ISM path): {ext,int}
 	input [1:0] diskHD,     // disk is 1.44MB HD (vs 720K DD): {ext,int}
 	output [1:0] diskEject,
@@ -946,6 +947,7 @@ module dataController_top(
 		.dataOut(swimDataOut),
 		.insertDisk(insertDisk),
 		.diskSides(diskSides),
+		.diskTags(diskTags),
 		.diskMFM(diskMFM),
 		.diskHD(diskHD),
 		.diskEject(diskEject),

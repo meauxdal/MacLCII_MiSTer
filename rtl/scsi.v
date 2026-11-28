@@ -260,9 +260,11 @@ assign io = (phase == PHASE_DATA_OUT) || (phase == PHASE_STATUS_OUT) || (phase =
 // serve data combinationally with no HPS fetch (rd_hps_blk stays 0), so they
 // must NOT take this stall. Depth-independent; replaces the old 2-slot "half
 // being filled" test. WRITE + non-data clauses unchanged.
+// A queued block still owns its write buffer until the HPS picks it up.
+reg    wr_pending;
 wire   io_busy = (phase == PHASE_DATA_OUT && cmd_read && (rd_cur_blk >= rd_hps_blk)) ||
-                 (phase == PHASE_DATA_IN  && (io_wr | io_ack) && data_cnt[9] == sd_buff_sel) ||
-                 (phase != PHASE_DATA_OUT && phase != PHASE_DATA_IN && (io_rd | io_wr | io_ack));
+                 (phase == PHASE_DATA_IN  && (io_wr | io_ack | wr_pending) && data_cnt[9] == sd_buff_sel) ||
+                 (phase != PHASE_DATA_OUT && phase != PHASE_DATA_IN && (io_rd | io_wr | io_ack | wr_pending));
 	// A zero-length transfer (e.g. INQUIRY with allocation length 0, or a
 	// WRITE with transfer length 0) must complete immediately: data_complete
 	// only sets on an ACK edge, which never comes when the initiator expects
@@ -469,7 +471,7 @@ wire [7:0] mode_sense_dout_next3 =
 
 // buffer to store incoming commands
 reg [3:0]  cmd_cnt;
-reg [7:0]  cmd [9:0];
+reg [7:0]  cmd [11:0];
 
 /* ----------------------- request data from/to io controller ----------------------- */
 
@@ -498,7 +500,6 @@ wire req_wr = ((((phase == PHASE_DATA_IN) && (data_cnt[8:0] == 0) && (data_cnt !
 
 always @(posedge clk) begin
 	reg old_wr;
-	reg wr_pending;
 	reg rd_busy;            // a read-prefetch sector fetch is outstanding
 
 	// A SCSI bus reset aborts any in-flight/queued disk IO.  Without this,
@@ -698,7 +699,8 @@ wire [7:0] op_code = cmd[0];
 wire [2:0] cmd_group = op_code[7:5];
 
 // check if a complete command has been received
-wire       cmd_cpl = cmd6_cpl || cmd10_cpl;
+wire       cmd_cpl = cmd6_cpl || cmd10_cpl || cmd12_cpl;
+wire       cmd12_cpl = (cmd_group == 3'b101) && (cmd_cnt == 12);
 wire       cmd6_cpl = (cmd_group == 3'b000) && (cmd_cnt == 6);
 wire       cmd10_cpl = ((cmd_group == 3'b010) || (cmd_group == 3'b001)) && (cmd_cnt == 10);
 

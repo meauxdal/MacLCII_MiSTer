@@ -56,8 +56,8 @@ module emu
 	`include "build_id.v"
 	localparam CONF_STR = {
 		"MacLCii;UART57600:115200;",
-		"F1,DSKIMG,Floppy 1;",
-		"F2,DSKIMG,Floppy 2;",
+		"F1,DSKIMGIMADC4,Floppy 1;",
+		"F2,DSKIMGIMADC4,Floppy 2;",
 		"SC0,IMGVHDHDA,SCSI disk (ID 0);",
 		"SC1,IMGVHDHDA,SCSI disk (ID 1);",
 		"-;",
@@ -566,8 +566,12 @@ module emu
 	// floppy disk image interface
 	wire dskReadAckInt;
 	wire [21:0] dskReadAddrInt;
+	wire [21:0] dskReadAddrIntImage;
+	assign dskReadAddrInt = dskReadAddrIntImage + (dsk_int_dc42 ? 22'd84 : 22'd0);
 	wire dskReadAckExt;
 	wire [21:0] dskReadAddrExt;
+	wire [21:0] dskReadAddrExtImage;
+	assign dskReadAddrExt = dskReadAddrExtImage + (dsk_ext_dc42 ? 22'd84 : 22'd0);
 
 	// dtack generation for 16 MHz mode
 	reg  dtack_en, mem_latch_d;
@@ -1348,12 +1352,13 @@ module emu
 		// floppy disk interface
 		.insertDisk({dsk_ext_ins, dsk_int_ins}),
 		.diskSides({dsk_ext_ds, dsk_int_ds}),
+		.diskTags({dsk_ext_tags, dsk_int_tags}),
 		.diskMFM({dsk_ext_mfm, dsk_int_mfm}),
 		.diskHD({dsk_ext_hd, dsk_int_hd}),
 		.diskEject(diskEject),
-		.dskReadAddrInt(dskReadAddrInt),
+		.dskReadAddrInt(dskReadAddrIntImage),
 		.dskReadAckInt(dskReadAckInt),
-		.dskReadAddrExt(dskReadAddrExt),
+		.dskReadAddrExt(dskReadAddrExtImage),
 		.dskReadAckExt(dskReadAckExt),
 		.diskMotor(diskMotor),
 		.diskAct(diskAct),
@@ -1405,23 +1410,26 @@ module emu
 	wire [23:0] dio_addr = ioctl_addr[24:1];  // word address from byte address
 	wire  [7:0] dio_index;
 
+	wire dc42_valid, dc42_tags;
+	wire [7:0] dc42_disk_format;
+	wire dc42_header_word = ioctl_write && (dio_index[5:0] == 1 || dio_index[5:0] == 2) && dio_addr < 24'd42;
+	dc42_header floppy_header (
+		.clk(clk_sys), .clear(dc42_header_word && dio_addr == 0),
+		.write_word(dc42_header_word), .word_addr(dio_addr[7:0]), .word_data(ioctl_data),
+		.file_size({39'd0, dio_addr, 1'b0}), .valid(dc42_valid), .has_tags(dc42_tags),
+		.disk_format(dc42_disk_format), .data_bytes()
+	);
+
+	// Downloads retain the container so raw disk contents cannot imitate a header.
+	reg dsk_int_dc42 = 0, dsk_int_tags = 0;
+	reg dsk_ext_dc42 = 0, dsk_ext_tags = 0;
+
 	// good floppy image sizes are 819200 bytes and 409600 bytes
 	reg dsk_int_ds, dsk_ext_ds;
 	reg dsk_int_ss, dsk_ext_ss;  // single sided image inserted
 	reg dsk_int_mfm, dsk_ext_mfm;  // MFM-format image (ISM/SWIM path): 720K or 1.44MB
 	reg dsk_int_hd,  dsk_ext_hd;   // 1.44MB HD (vs 720K DD)
 
-	// DiskCopy 4.2 (.dsk/.image) support: an 84-byte (42-word) header precedes
-	// the raw logical-order sector data (tags trail the data; they land past
-	// the disk region and are ignored). Detect = Pascal name length 1-63 at
-	// byte 0 AND private magic $0100 at bytes 82-83 (word 41 = 16'h0001 after
-	// the ioctl byte order). Once detected, subsequent words write 42 words
-	// lower, overwriting the header bytes — SDRAM ends up holding pure sector
-	// data exactly like a raw image. Raw images can't false-trigger: byte 0
-	// of a bootable HFS floppy is 'L' (76 > 63) or $00 for blank media.
-	reg dc42_name_ok;
-	reg dc42_skip;
-	reg [7:0] dc42_disk_format;  // DC42 byte 0x50: 0=400K GCR,1=800K GCR,2=720K MFM,3=1440K MFM
 
 	// any known type of disk image inserted?
 	wire dsk_int_ins = dsk_int_ds || dsk_int_ss || dsk_int_mfm;
@@ -1431,18 +1439,20 @@ module emu
 	always @(posedge clk_sys) begin
 		reg old_down;
 		old_down <= dio_download;
-		if(old_down && ~dio_download && dio_index == 1) begin
-			// GCR (IWM path) — raw word count, or DC42 disk_format byte (rusty-backup
-			// dc42.rs: 0x50 = 0/1/2/3 = 400G/800G/720M/1440M, authoritative + tag-agnostic).
-			dsk_int_ds  <= (dio_addr == 409600) || (dc42_skip && dc42_disk_format == 8'd1);
-			dsk_int_ss  <= (dio_addr == 204800) || (dc42_skip && dc42_disk_format == 8'd0);
+		if(old_down && ~dio_download && dio_index[5:0] == 1) begin
+			dsk_int_dc42 <= dc42_valid;
+			dsk_int_tags <= dc42_tags;
+			dsk_int_ds  <= (dio_addr == 409600) || (dc42_valid && dc42_disk_format == 8'd1);
+			dsk_int_ss  <= (dio_addr == 204800) || (dc42_valid && dc42_disk_format == 8'd0);
 			// MFM (ISM path): 720K DD (368640 words) / 1.44MB HD (737280 words)
 			dsk_int_mfm <= (dio_addr == 368640) || (dio_addr == 737280) ||
-			               (dc42_skip && (dc42_disk_format == 8'd2 || dc42_disk_format == 8'd3));
-			dsk_int_hd  <= (dio_addr == 737280) || (dc42_skip && dc42_disk_format == 8'd3);
+			               (dc42_valid && (dc42_disk_format == 8'd2 || dc42_disk_format == 8'd3));
+			dsk_int_hd  <= (dio_addr == 737280) || (dc42_valid && dc42_disk_format == 8'd3);
 		end
 
 		if(diskEject[0]) begin
+			dsk_int_dc42 <= 0;
+			dsk_int_tags <= 0;
 			dsk_int_ds <= 0;
 			dsk_int_ss <= 0;
 			dsk_int_mfm <= 0;
@@ -1454,15 +1464,19 @@ module emu
 		reg old_down;
 
 		old_down <= dio_download;
-		if(old_down && ~dio_download && dio_index == 2) begin
-			dsk_ext_ds  <= (dio_addr == 409600) || (dc42_skip && dc42_disk_format == 8'd1);
-			dsk_ext_ss  <= (dio_addr == 204800) || (dc42_skip && dc42_disk_format == 8'd0);
+		if(old_down && ~dio_download && dio_index[5:0] == 2) begin
+			dsk_ext_dc42 <= dc42_valid;
+			dsk_ext_tags <= dc42_tags;
+			dsk_ext_ds  <= (dio_addr == 409600) || (dc42_valid && dc42_disk_format == 8'd1);
+			dsk_ext_ss  <= (dio_addr == 204800) || (dc42_valid && dc42_disk_format == 8'd0);
 			dsk_ext_mfm <= (dio_addr == 368640) || (dio_addr == 737280) ||
-			               (dc42_skip && (dc42_disk_format == 8'd2 || dc42_disk_format == 8'd3));
-			dsk_ext_hd  <= (dio_addr == 737280) || (dc42_skip && dc42_disk_format == 8'd3);
+			               (dc42_valid && (dc42_disk_format == 8'd2 || dc42_disk_format == 8'd3));
+			dsk_ext_hd  <= (dio_addr == 737280) || (dc42_valid && dc42_disk_format == 8'd3);
 		end
 
 		if(diskEject[1]) begin
+			dsk_ext_dc42 <= 0;
+			dsk_ext_tags <= 0;
 			dsk_ext_ds <= 0;
 			dsk_ext_ss <= 0;
 			dsk_ext_mfm <= 0;
@@ -1478,26 +1492,13 @@ module emu
 	reg [15:0] dio_data;
 	reg        dio_write;
 
-	// DC42 write offset: active from the word after the magic (word 41)
-	wire [19:0] dio_flp_a = dc42_skip ? (dio_addr[19:0] - 20'd42) : dio_addr[19:0];
-
 	always @(posedge clk_sys) begin
 		reg old_cyc = 0;
 		if(ioctl_write) begin
-			if (dio_index[1:0] != 2'b00) begin
-				// DC42 header detection (floppy downloads only)
-				if (dio_addr[19:0] == 20'd0) begin
-					dc42_skip    <= 1'b0;
-					dc42_name_ok <= (ioctl_data[7:0] >= 8'd1) && (ioctl_data[7:0] <= 8'd63);
-				end else if (dio_addr[19:0] == 20'd40)
-					dc42_disk_format <= ioctl_data[7:0];  // byte 0x50 (low byte of word 40)
-				else if (dio_addr[19:0] == 20'd41 && dc42_name_ok && ioctl_data == 16'h0001)
-					dc42_skip <= 1'b1;
-			end
 			dio_data <= {ioctl_data[7:0], ioctl_data[15:8]};
 			case (dio_index[1:0])
-				2'b01:   dio_a <= 23'h600000 + {3'b0, dio_flp_a};  // Floppy 1
-				2'b10:   dio_a <= 23'h700000 + {3'b0, dio_flp_a};  // Floppy 2
+				2'b01:   dio_a <= 23'h600000 + {3'b0, dio_addr[19:0]};  // Floppy 1
+				2'b10:   dio_a <= 23'h700000 + {3'b0, dio_addr[19:0]};  // Floppy 2
 				default: dio_a <= {5'b10100, dio_addr[17:0]};      // ROM at $500000 (must match addrController rom_sdram_word)
 			endcase
 			ioctl_wait <= 1;
