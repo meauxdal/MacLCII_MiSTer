@@ -52,7 +52,9 @@ module asc(
 	// Sample rate: MAME streams the ASC at 22257 Hz. 32.5 MHz / 22257 ≈ 1460.
 	localparam SAMPLE_DIV = 16'd1460;
 
-	reg [7:0]  fifo_a [0:1023];
+	(* ramstyle = "M10K,no_rw_check" *) reg [7:0] fifo_a [0:1023];
+	reg [7:0]  fifo_a_q, fifo_a_forward;
+	reg        fifo_a_forward_valid;
 	reg [9:0]  wptr_a, rptr_a;
 	reg [10:0] count_a;          // 0..1024
 	reg [15:0] sample_div;
@@ -91,6 +93,20 @@ module asc(
 	wire pop_tick     = (sample_div == SAMPLE_DIV - 1);
 	wire pop_a        = pop_tick && (count_a != 0);
 	wire fifo_a_push  = fifo_a_write && (count_a < 1024) && !fifo_clear;
+	wire fifo_a_store = !reset && fifo_a_push;
+	wire [7:0] fifo_a_head = fifo_a_forward_valid ? fifo_a_forward : fifo_a_q;
+
+	always @(posedge clk) begin
+		if (fifo_a_store)
+			fifo_a[wptr_a] <= data_in;
+		fifo_a_q <= fifo_a[rptr_a];
+
+		// On an empty FIFO the write hits the read port. Forward the byte
+		// for a sample tick on the very next clock.
+		fifo_a_forward_valid <= fifo_a_store && (count_a == 0);
+		if (fifo_a_store && (count_a == 0))
+			fifo_a_forward <= data_in;
+	end
 
 	// Live FIFO A status byte ($804): bit0 = STAT_HALF_FULL_A (half-empty),
 	// bit1 = STAT_EMPTY_OR_FULL_A. Per MAME asc_v8, bit1 is set when the FIFO is
@@ -118,8 +134,8 @@ module asc(
 				sample_div  <= 0;
 				sample_tick <= 1'b1;
 				if (count_a != 0) begin
-					sample_l <= {~fifo_a[rptr_a][7], fifo_a[rptr_a][6:0], 8'h00};
-					sample_r <= {~fifo_a[rptr_a][7], fifo_a[rptr_a][6:0], 8'h00};
+					sample_l <= {~fifo_a_head[7], fifo_a_head[6:0], 8'h00};
+					sample_r <= {~fifo_a_head[7], fifo_a_head[6:0], 8'h00};
 				end
 				// when empty, hold the last sample (matches MAME asc_v8)
 			end else begin
@@ -130,10 +146,8 @@ module asc(
 			if (fifo_clear) begin
 				wptr_a <= 0; rptr_a <= 0; count_a <= 0;
 			end else begin
-				if (fifo_a_push) begin
-					fifo_a[wptr_a] <= data_in;
+				if (fifo_a_push)
 					wptr_a <= wptr_a + 1'b1;
-				end
 				if (pop_a)
 					rptr_a <= rptr_a + 1'b1;
 				case ({fifo_a_push, pop_a})
