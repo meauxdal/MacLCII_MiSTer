@@ -820,7 +820,7 @@ module emu
 
 
 		.insertDisk({dsk_ext_ins, dsk_int_ins}),
-		.diskSides({dsk_ext_ds, dsk_int_ds}), .diskTags(2'b00),
+		.diskSides({dsk_ext_ds, dsk_int_ds}), .diskTags(2'b00), .diskMoofBytes(46'd0),
 		.diskMFM(2'b00),   // sim: MFM/ISM floppy path not exercised
 		.diskHD(2'b00),
 		.diskEject(diskEject),

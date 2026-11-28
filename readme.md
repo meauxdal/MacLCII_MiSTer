@@ -67,6 +67,8 @@ A tool to create hard-disk images (with driver and partition table) is available
 
 ## Floppy disk support
 
+The experimental MOOF path accepts read-only bitstreams up to 4 MiB for 400 KB and 800 KB GCR and 1.44 MB HD MFM. The second floppy slot requires at least 32 MiB of SDRAM. Guest access is unverified.
+
 **Not currently working.** The OSD exposes two floppy slots ("Floppy 1" and "Floppy 2") and the
 core accepts raw disk images (`.dsk` / `.img`), but floppy boot/read is not functional at this
 time. Use a SCSI hard-disk image instead.

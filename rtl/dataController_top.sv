@@ -86,6 +86,7 @@ module dataController_top(
 	input [1:0] insertDisk,
 	input [1:0] diskSides,
 	input [1:0] diskTags,
+	input [45:0] diskMoofBytes,
 	input [1:0] diskMFM,    // disk is MFM-format (ISM path): {ext,int}
 	input [1:0] diskHD,     // disk is 1.44MB HD (vs 720K DD): {ext,int}
 	output [1:0] diskEject,
@@ -948,6 +949,7 @@ module dataController_top(
 		.insertDisk(insertDisk),
 		.diskSides(diskSides),
 		.diskTags(diskTags),
+		.diskMoofBytes(diskMoofBytes),
 		.diskMFM(diskMFM),
 		.diskHD(diskHD),
 		.diskEject(diskEject),

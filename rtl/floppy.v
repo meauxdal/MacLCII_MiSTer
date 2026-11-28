@@ -79,6 +79,7 @@ module floppy
 	input insertDisk,
 	input diskSides,
 	input diskTags,
+	input [22:0] moofBytes,
 	output diskEject,
 
 	output motor,
@@ -91,6 +92,8 @@ module floppy
 	// MFM (ISM/SWIM) read path — 720K/1.44MB
 	input        mfm_disk,   // this disk is MFM (use the MFM generator for fetch+bytes)
 	input        mfm_hd,     // 1.44MB HD (18 spt) vs 720K DD (9 spt)
+	input        ism_spin,
+	output reg   moofMfmReady,
 	input        mfm_pull,   // SWIM ISM read: advance one decoded byte
 	output [7:0] mfm_byte,   // current decoded MFM byte
 	output       mfm_mark,   // current byte is an address-mark (A1)
@@ -162,7 +165,7 @@ module floppy
 	(
 
 		.clk		( clk ),
-		.ready	( ~old_newByteReady & newByteReady ),
+		.ready	( !diskMoof && ~old_newByteReady && newByteReady ),
 
 		.rst     ( !_reset ),
 
@@ -184,6 +187,27 @@ module floppy
 	always @(posedge clk) mfm_pull_d <= mfm_pull;
 	wire mfm_adv = mfm_pull & ~mfm_pull_d;
 
+	wire [7:0] legacyByte;
+	wire legacyMark, legacyCrc;
+	reg [7:0] heldMoofByte;
+	reg heldMoofMark, heldMoofCrc;
+	assign mfm_byte = diskMoof ? heldMoofByte : legacyByte;
+	assign mfm_mark = diskMoof ? heldMoofMark : legacyMark;
+	assign mfm_crc0 = diskMoof ? heldMoofCrc : legacyCrc;
+	always @(posedge clk) begin
+		if (!_reset || !diskMoof || !mfm_disk || !(motor || ism_spin) || !insertDisk)
+			moofMfmReady <= 0;
+		else begin
+			if (mfm_adv) moofMfmReady <= 0;
+			if (cep && moofReady) begin
+				moofMfmReady <= 1;
+				heldMoofByte <= moofData;
+				heldMoofMark <= moofMark;
+				heldMoofCrc <= moofCrcZero;
+			end
+		end
+	end
+
 	mfm_track_encoder menc
 	(
 		.clk   ( clk ),
@@ -194,13 +218,26 @@ module floppy
 		.hd    ( mfm_hd ),
 		.addr  ( mfmReadAddr ),
 		.idata ( dskReadDataLatch ),
-		.odata ( mfm_byte ),
-		.omark ( mfm_mark ),
-		.ocrc0 ( mfm_crc0 )
+		.odata ( legacyByte ),
+		.omark ( legacyMark ),
+		.ocrc0 ( legacyCrc )
 	);
 
 	// SDRAM fetch address: the MFM generator for MFM disks, else the GCR encoder.
-	assign dskReadAddr = mfm_disk ? mfmReadAddr : gcrReadAddr;
+	wire diskMoof = moofBytes != 0;
+	wire [21:0] moofAddr;
+	wire [7:0] moofData;
+	wire moofReady, moofIndex, moofMark, moofCrcZero;
+	floppy_moof moof_player (
+		.clk(clk), .cep(cep),
+		.active(_reset && diskMoof && insertDisk && !driveRegs[`DRIVE_REG_CSTIN]),
+		.spinning(motor || (mfm_disk && ism_spin)), .track(driveTrack), .side(driveSide && (mfm_disk || doubleSidedDisk)),
+		.image_bytes(moofBytes), .hd_mfm(mfm_disk), .addr(moofAddr), .slot_busy(dskReadAck || dskReadAckD),
+		.rd_ack(dskReadAckD), .rd_data(dskReadData),
+		.data(moofData), .valid(moofReady),
+		.index(moofIndex), .mark(moofMark), .crc_zero(moofCrcZero)
+	);
+	assign dskReadAddr = diskMoof ? moofAddr : (mfm_disk ? mfmReadAddr : gcrReadAddr);
 	
 	// TODO: auto-detect doubleSidedDisk from image file size
 	wire doubleSidedDisk = diskSides;
@@ -224,7 +261,12 @@ module floppy
 		else begin			
 			if(cep) begin
 			// at time 0, latch a new byte and advance the drive head
-			if (diskDataByteTimer == 0 && readyToAdvanceHead && diskImageData != 0) begin
+			if (diskMoof) begin
+				newByteReady <= moofReady && !mfm_disk;
+				if (moofReady && !mfm_disk) diskDataIn <= moofData;
+				diskImageData <= 0;
+				diskDataByteTimer <= 0;
+			end else if (diskDataByteTimer == 0 && readyToAdvanceHead && diskImageData != 0) begin
 				diskDataIn <= diskImageData;
 				newByteReady <= 1;
 				diskDataByteTimer <= 1;  // make timer run again
@@ -272,7 +314,7 @@ module floppy
 	wire lstrbEdge = lstrb == 1'b0 && lstrbPrev == 1'b1;
 
 	assign readData = _enable ? 8'hFF :
-	                  (driveReadAddr == `DRIVE_REG_RDDATA0 || driveReadAddr == `DRIVE_REG_RDDATA1) ? diskDataIn :
+	                  (driveReadAddr == `DRIVE_REG_RDDATA0 || driveReadAddr == `DRIVE_REG_RDDATA1) ? (mfm_disk && diskMoof ? {~moofIndex, 7'd0} : diskDataIn) :
 							{ driveRegsAsRead[driveReadAddr], 7'h00 };
 		
 	// write drive registers

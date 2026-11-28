@@ -73,6 +73,7 @@ module swim
 	output [1:0] diskEject,
 	input [1:0] diskSides,
 	input [1:0] diskTags,
+	input [45:0] diskMoofBytes,
 	input [1:0] diskMFM,    // disk is MFM-format (ISM path): {ext,int}
 	input [1:0] diskHD,     // disk is 1.44MB HD: {ext,int}
 
@@ -132,6 +133,7 @@ module swim
 	// MFM (ISM) read stream from each drive + the pull/advance one-shot
 	wire [7:0] mfm_byte_int, mfm_byte_ext;
 	wire mfm_mark_int, mfm_mark_ext, mfm_crc0_int, mfm_crc0_ext;
+	wire [1:0] moof_mfm_ready;
 	reg  mfm_advance;    // 1-cen pull to the active drive's MFM generator
 	reg  ism_rd_armed;   // one advance per ISM reg0/1 read access
 	wire mfm_pull_int = mfm_advance && !selectExternalDrive;
@@ -164,6 +166,7 @@ module swim
 		.insertDisk(insertDisk[0]),
 		.diskSides(diskSides[0]),
 		.diskTags(diskTags[0]),
+		.moofBytes(diskMoofBytes[22:0]),
 		.diskEject(diskEject[0]),
 
 		.motor(diskMotor[0]),
@@ -175,6 +178,8 @@ module swim
 		.mfm_disk(diskMFM[0]),
 		.mfm_hd(diskHD[0]),
 		.mfm_pull(mfm_pull_int),
+		.ism_spin(ism_mode && ism_mode_reg[7] && (selectExternalDrive == 1'd0)),
+		.moofMfmReady(moof_mfm_ready[0]),
 		.mfm_byte(mfm_byte_int),
 		.mfm_mark(mfm_mark_int),
 		.mfm_crc0(mfm_crc0_int)
@@ -200,6 +205,7 @@ module swim
 		.insertDisk(insertDisk[1]),
 		.diskSides(diskSides[1]),
 		.diskTags(diskTags[1]),
+		.moofBytes(diskMoofBytes[45:23]),
 		.diskEject(diskEject[1]),
 
 		.motor(diskMotor[1]),
@@ -211,6 +217,8 @@ module swim
 		.mfm_disk(diskMFM[1]),
 		.mfm_hd(diskHD[1]),
 		.mfm_pull(mfm_pull_ext),
+		.ism_spin(ism_mode && ism_mode_reg[7] && (selectExternalDrive == 1'd1)),
+		.moofMfmReady(moof_mfm_ready[1]),
 		.mfm_byte(mfm_byte_ext),
 		.mfm_mark(mfm_mark_ext),
 		.mfm_crc0(mfm_crc0_ext)
@@ -223,6 +231,10 @@ module swim
 	wire [7:0] mfm_byte_sel = selectExternalDrive ? mfm_byte_ext : mfm_byte_int;
 	wire mfm_mark_sel = selectExternalDrive ? mfm_mark_ext : mfm_mark_int;
 	wire mfm_crc0_sel = selectExternalDrive ? mfm_crc0_ext : mfm_crc0_int;
+	wire hdMoofSelected = selectExternalDrive
+		? diskMFM[1] && diskMoofBytes[45:23] != 0
+		: diskMFM[0] && diskMoofBytes[22:0] != 0;
+	wire mfm_has_byte = !hdMoofSelected || (selectExternalDrive ? moof_mfm_ready[1] : moof_mfm_ready[0]);
 	wire mfm_sense    = selectExternalDrive ? senseExt : senseInt;  // write-protect/sense
 	// ISM MFM-read active: ISM personality + ACTION (mode bit3) + read (mode bit4=0)
 	wire ism_read_active = ism_mode && ism_mode_reg[3] && !ism_mode_reg[4];
@@ -315,10 +327,10 @@ module swim
 				// current decoded byte (mark status is in the handshake); otherwise
 				// the legacy CPU-written FIFO.
 				3'h0:
-					dataOutLo = ism_read_active ? mfm_byte_sel
+					dataOutLo = ism_read_active ? (mfm_has_byte ? mfm_byte_sel : 8'hff)
 					          : (ism_fifo_pos == 0) ? 8'h00 : ism_fifo[0][7:0];
 				3'h1:
-					dataOutLo = ism_read_active ? mfm_byte_sel
+					dataOutLo = ism_read_active ? (mfm_has_byte ? mfm_byte_sel : 8'hff)
 					          : (ism_fifo_pos == 0) ? 8'h00 : ism_fifo[0][7:0];
 				3'h2: // Error register
 					dataOutLo = ism_error;
@@ -335,7 +347,7 @@ module swim
 				// In MFM read a byte is always ready, so b7/b6=1.
 				3'h7:
 					dataOutLo = ism_read_active
-						? {1'b1, 1'b1, (ism_error != 0), 1'b0,
+						? {mfm_has_byte, mfm_has_byte, (ism_error != 0), 1'b0,
 						   mfm_sense, mfm_sense, ~mfm_crc0_sel, mfm_mark_sel}
 						: {(ism_fifo_pos != 0), (ism_fifo_pos < 2), (ism_error != 0),
 						   1'b0, mfm_sense, 3'b000};
@@ -546,7 +558,7 @@ module swim
 				if (ism_rd_armed) begin
 					ism_rd_armed <= 1'b0;
 					mfm_advance  <= 1'b1;
-					if (ism_reg_addr == 3'h0 && mfm_mark_sel) ism_error[1] <= 1'b1;
+					if (ism_reg_addr == 3'h0 && mfm_has_byte && mfm_mark_sel) ism_error[1] <= 1'b1;
 				end else
 					mfm_advance <= 1'b0;
 			end else begin
