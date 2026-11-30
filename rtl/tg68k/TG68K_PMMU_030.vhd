@@ -242,8 +242,14 @@ architecture rtl of TG68K_PMMU_030 is
   signal saved_fc           : std_logic_vector(2 downto 0) := (others => '0');
   signal saved_is_insn      : std_logic := '0';
   signal saved_rw           : std_logic := '0';
-  -- a write for write protection: R/W low or RMC (UM 9.5.3.1), so CAS2/CAS/TAS fault
-  -- on their read; the M bit is still set at the write, not at the RMC read
+  -- the access is a write for protection: R/W low or RMC asserted (UM 9.5.3.1
+  -- WP: "a write access or a read-modify-write access ... causes a bus error
+  -- exception to be taken immediately") - so CAS2/CAS/TAS fault on their
+  -- READ, before anything is written (KNOWN ISSUES 21, scan 2).  The M bit
+  -- is still set at the write, not at the RMC read as UM 9.5.3.1 says ("R/W
+  -- or RMC"): the extra walk that forced made a non-faulting CAS2.W's read
+  -- wrong (the regression's dsweep DSW_WP=1 188/194) - a CAS that compares
+  -- unequal leaves M clear where the 68030 sets it
   signal saved_wacc         : std_logic := '0';
   signal req_prev           : std_logic := '0';
   signal translation_pending : std_logic := '0';
@@ -277,13 +283,14 @@ architecture rtl of TG68K_PMMU_030 is
   signal atc_mru_update_idx : integer range 0 to ATC_ENTRIES-1 := 0;  -- Index to update
   signal atc_mbit_inval_req : std_logic := '0';  -- Request ATC invalidation for M-bit miss (per WinUAE)
   signal atc_mbit_inval_idx : integer range 0 to ATC_ENTRIES-1 := 0;  -- Index to invalidate
-  -- the same-clock ATC hit (fast_xlat below)
+  -- SE30_PLAN.md 1.17.3 option A: the same-clock ATC hit (fast_xlat below)
   signal fast_hit  : std_logic;
   signal fast_phys : std_logic_vector(31 downto 0);
   signal fast_ci   : std_logic;
   signal fast_wp   : std_logic;
-  -- the fast set: the few most recently used ATC entries, at the TC page size, that
-  -- fast_xlat compares in the same clock (fast_set below loads and clears them)
+  -- SE30_PLAN.md 1.17.8: the fast set - the few most recently used ATC
+  -- entries, copied out of the 22 at the TC page size, that fast_xlat
+  -- compares in the same clock (fast_set below loads and clears them)
   constant FAST_ENTRIES : integer := 4;
   type fs_addr_t is array(0 to FAST_ENTRIES-1) of std_logic_vector(31 downto 0);
   type fs_fc_t   is array(0 to FAST_ENTRIES-1) of std_logic_vector(2 downto 0);
@@ -1489,7 +1496,8 @@ begin
   -- BUG #178 FIX: Use correct extension word P-register selectors (bits 14-10):
   --   TT0: 00010 (0x02), TT1: 00011 (0x03), TC: 10000 (0x10)
   --   SRP: 10010 (0x12), CRP: 10011 (0x13), MMUSR: 11000 (0x18)
-  -- Selected by reg_rsel, without reg_sel's state gating (timing)
+  -- Selected by reg_rsel: reg_sel's state gating made this mux the head of the
+  -- kernel's longest clk_sys path (SE30_PLAN.md, the IIcx CPU timing miss)
   reg_rdat <= TT0                          when reg_rsel = "00010" else
               TT1                          when reg_rsel = "00011" else
               TC                           when reg_rsel = "10000" else
@@ -1669,8 +1677,39 @@ begin
     -- No need to re-check here
   end process;
   
-  -- the same-clock ATC hit: a clean access through an entry of the fast set answers in the
-  -- same clock (UM 11.2.6); misses, faults and walks take the registered path a clock later
+  -- SE30_PLAN.md 1.17.3 option A: the same-clock ATC hit.  On the MC68030
+  -- "the address translation time is completely overlapped with on-chip
+  -- cache accesses and has no effect on instruction timing" (UM 11.2.6) when
+  -- the ATC holds the translation.  The registered path below takes a clock to
+  -- refresh addr_phys_reg, and busy held every new address for it - a whole
+  -- C16M clock lost on each kernel step under translation.  This finds the
+  -- same entry the registered search finds (the last valid entry whose FC and
+  -- aligned base match, a write needing M or WP or a fault entry - BUG #410's
+  -- rule) and, when the access through it is clean - no fault entry, no write
+  -- to a write-protected page, no user access to a supervisor page - and
+  -- nothing else is in flight (no fault, walk, flush, PLOAD or context change),
+  -- answers in the same clock: busy low, the entry's base with the page offset
+  -- merged in (taken only when the base has no bits in the offset, so the
+  -- merge equals the registered path's add).  Everything else - misses, faults,
+  -- walks - stays on the registered path, which still runs and lands the same
+  -- result a clock later.
+  --
+  -- SE30_PLAN.md 1.17.8 (option a of 1.17.7): the compare is no longer over
+  -- the 22 entries.  Compile 35 timed the 22-way search at 11.5 ns of the
+  -- path's 33.4 (four cells of per-entry masked compare, two of the "last
+  -- match" priority chain, three of the 22:1 mux, two of the clean test),
+  -- and the path swung from +0.5 to -2.3 ns across four fits.  The same-clock
+  -- answer now comes from the FAST SET: up to four ATC entries, copied out
+  -- of the 22 by fast_set below, held at the TC page size with one registered
+  -- page mask shared by all, their clean-access tests (a write needs M and
+  -- not WP; a user access needs U_ACC) worked out when they are loaded.  The
+  -- set is kept canonical (one copy of a page) so at most one entry matches
+  -- and the mux is an AND-OR, not a priority chain; the physical address is
+  -- the entry's page OR the page offset.  The set is always a subset of the
+  -- ATC's valid, non-fault entries: it is loaded only from the registered
+  -- path's hits and cleared in every clock in which an ATC entry can change
+  -- (fast_set), so a fast hit is exactly the answer the registered path lands
+  -- a clock later - as before, misses, faults and walks take that path.
   fast_xlat: process(req, fc, rw, addr_log, tc_en, mmudis, ttr0_match_comb, ttr1_match_comb,
                      atc_flush_req, fault_reg, walker_fault, walker_fault_ack_pending,
                      translation_pending, wstate, pload_active, xlat_cfg_seq_seen, xlat_cfg_seq,
@@ -1700,7 +1739,7 @@ begin
       ci   := ci or (fs_ci(i) and ok);
       wp   := wp or (fs_wp(i) and ok);
     end loop;
-    -- nothing else in flight: the MMU quiet
+    -- nothing else in flight: the same quiet-MMU test as 1.17.3's
     if req = '1' and fc /= "111" and ttr0_match_comb = '0' and ttr1_match_comb = '0' and
        tc_en = '1' and mmudis = '0' and atc_flush_req = '0' and fault_reg = '0' and
        walker_fault = '0' and walker_fault_ack_pending = '0' and translation_pending = '0' and
@@ -1715,8 +1754,17 @@ begin
     fast_wp   <= wp;
   end process;
 
-  -- the fast set's keeper: loaded from the registered path's hits, emptied whenever an
-  -- ATC entry or the translation context can change
+  -- The fast set's keeper (1.17.8).  Loads: the registered path asks for an
+  -- MRU update the clock after every ATC hit (atc_mru_update_req/idx); if
+  -- that entry is a real translation (not a cached fault) and its bases are
+  -- page-aligned, it is copied in - over its own earlier copy if the set has
+  -- the page already (which also refreshes that copy's MRU bit), else into
+  -- an empty slot, else the first slot not recently used, with the ATC's
+  -- pseudo-LRU rule.  Clears: every clock in which the walker may write an
+  -- ATC entry (a walk in progress or requested, a fill, PFLUSH, the M-bit
+  -- invalidation) or the translation context changes (TC/CRP/SRP written,
+  -- translation off, a page-size change) empties the whole set.  Clearing
+  -- too often costs only the refill - one registered-path clock per page.
   fast_set: process(clk, nreset)
     variable mask    : std_logic_vector(31 downto 0);
     variable idx     : integer range 0 to ATC_ENTRIES-1;
@@ -1805,7 +1853,7 @@ begin
                    else addr_log when (ttr0_match_comb = '1' or ttr1_match_comb = '1')
                    else addr_log when tc_en = '0'
                    else addr_log when mmudis = '1'  -- MC68030 UM 9.2.3
-                   else fast_phys when fast_hit = '1'  -- the same-clock ATC hit
+                   else fast_phys when fast_hit = '1'  -- 1.17.3: the same-clock ATC hit
                    else addr_phys_reg;
   -- BUG #126 V2 FIX: Combinational bypass for cache_inhibit when MMU disabled
   -- Without this, cache_inhibit_reg retains stale value (pmmu_req='0' when MMU off)
@@ -5048,7 +5096,7 @@ begin
       -- completes, busy='1' persists (addr mismatch) and fault_reg clears (new
       -- translation for new addr) -> permanent deadlock, berr never dispatched.
       if (pload_active = '0' and
-          (tmatch0 = '1' or tmatch1 = '1' or fast_hit = '1' or   -- a clean ATC hit, this clock
+          (tmatch0 = '1' or tmatch1 = '1' or fast_hit = '1' or   -- 1.17.3: a clean ATC hit, this clock
           (fault_reg = '1' and translated_cfg_seq = xlat_cfg_seq and fault_current_req_match = '1') or
           (translation_pending = '0' and wstate = W_IDLE and walker_fault = '0' and walker_fault_ack_pending = '0' and
            (req = '0' or (translated_addr = addr_log and translated_fc = fc and translated_rw = rw and translated_cfg_seq = xlat_cfg_seq))))) then

@@ -1,672 +1,781 @@
-// JTAG In-System probes for MacLCii — ported from the LBMacTwo dbg_min.sv
-// methodology (same instance IDs and layouts wherever a probe has an
-// LBMacTwo twin, so the decode knowledge and reader tooling carry over).
+// dbg_probes.sv - JTAG In-System Probes for the bring-up (SE30_PLAN.md 3.5).
 //
-// Read with:  bash scripts/read_probes.sh          (all probes, decoded)
-//             quartus_stp_tcl -t scripts/sample_loop.tcl 120   (loop sampler)
+// WHY PROBES: the first hardware question is "did the CPU fetch from ROM,
+// run, and stop where the machine bench said it would?"  A live probe holds
+// the last latched values and is read while the machine sits there, with
+// nothing to trigger in advance - the MacPlus and MacLC practice, and the
+// same primitive and reader (quartus_stp -t scripts/read_probes.tcl).
+// Reading over JTAG is the one hardware access the standing rules allow.
 //
-// FPGA-ONLY: this module is instantiated from MacLC.sv (never sim.v), so
-// the altsource_probe Altera primitive never reaches Verilator. Keep it
-// that way — do NOT add it to the simulator top.
+// FPGA-ONLY: instantiated from MacSE30.sv behind USE_DBG_PROBES (set in
+// MacSE30.qsf), so altsource_probe never reaches a simulator.
 //
-// Probe deck (15 instances; LBMacTwo's JTAG hub ceiling was ~20 on a much
-// fuller device — headroom is fine, but if a future fit fails trim PASC/
-// PAUD/PVID first):
-//
-//   PADR  cpuAddr snapshot              PSTA  bus/decoder/IRQ state
-//   PACT  bus-cycle counter             PIFA  last instruction-fetch addr
-//   PIFD  live {IF addr16, opcode16}    PDRD  live {I/O rd addr field, data}
-//   PSCS  last SCSI reg read + value    PSC3  phases/max-phase/io+sd acks
-//   PSCW  write-stall snapshot          PSNC  pseudo-DMA engine state
-//   PSWL  IRQ/deferral machine state    PSC6  {rst/completion, last opcodes}
-//   PASC  ASC irq vs CPU-write cadence  PAUD  audio sample min/max
-//   PVID  video mode/vbl/CLUT/VRAM activity
-module dbg_probes (
-    input wire        clk,
+// The deck, five 32-bit probes:
+//   PBLD  the git SHA of the bitstream: rtl/build_tag.v, stamped from HEAD
+//         by scripts/stamp_build_tag.ps1 before every compile and committed
+//         as 0, so a capture names its build or says UNSTAMPED (MacPlus's
+//         practice: two builds once gave identical captures and nothing
+//         said which was on the board).  scripts/archive_build.ps1 names
+//         the archived .rbf by the same tag.
+//   PIFA  the last instruction-fetch address (FC = 6, AS* falling)
+//   PLAS  the last bus-cycle address, any FC
+//   PSTA  {FC, R/W*, DSACK*, berr seen, halted, sdram ready, rom loaded,
+//          reset released, cap_sel, cap_fail, cap_ok[1:0], 1'b0,
+//          bus-error count[15:0]} - the cap_* bits are the SDRAM read-
+//          capture training's verdict (plan 3.8 item 18): which capture
+//          it chose (0 = A, 1 = B), whether neither was clean, which were
+//          ({A, B}); PCAP has the failure counts behind them
+//   PACT  the bus-cycle count: is the CPU alive at all?
+// and, since Section 4 (plan 4.8):
+//   PVIA  {overlay, ramsiz[1:0], vsyncen_n, VIA1 IER[6:0], VIA1 IFR[6:0],
+//          VIA2 IER[6:0], VIA2 IFR[6:0]}: did the ROM clear overlay, what
+//          size did it set, is the VBL armed and firing
+//   PIRQ  {level-2 acknowledges[15:0], level-1 acknowledges[15:0]}: the
+//          FC = 7 cycles by A3-A1; 60 a second on level 1 if the VBL works
+// and, since plan 3.8 items 18 and 19 (the SDRAM read capture, the peek
+// and poke):
+//   PCAP  the training's failure counts; PMEM the machine's last read
+//   PPEK  the peek/poke: source {go, hold, we, raw, 3'b0, longword
+//         address[24:0]}, probe {operations done[7:0], data[31:0]}
+//   PPOK  source only: {25'b0, raw chip, DQM force, odd, byte enables,
+//         write data}
+//   PRAW  source only: the controller's raw experiment schedule word
+//   PPKS  the poke's status
+// and, since plan 3.8 item 23:
+//   PREG  {D6, D7}, 64 bits, registered here on clk: the ROM's start-up
+//         tests leave a failure's code in D6 and their flags in D7 when
+//         they drop into the serial test manager (its command loop at
+//         $40802EDC sends D6 and D7's low word to the host) - what a Sad
+//         Mac would show, before there is video to show it on
+// and, since plan 5.8 (the SWIM, rung 1):
+//   PSWM  64 bits, registered here on clk: the SWIM's {ISM selected, L7,
+//         L6, drive select, MotorOn, PH3-0, IWM mode[4:0], delayed MotorOn,
+//         /ENBL1, /ENBL2, SENSE, IWM mode bit 5 (test), switch count[1:0],
+//         ISM mode[7:0], ISM
+//         setup[7:0], phase directions[3:0], IWM configuration[2:0], 0000}
+//         and the internal drive's {motor, direction, eject latch, MFM,
+//         disk in, /READY, stepping, settling, spinning up, track[6:0]}:
+//         did the ROM's mode-set loop set $17, did the .Sony Open find the
+//         SWIM and the SuperDrive, and where the drive is in a seek
+// and, since plan 6.6 (the ADB and the clock chip):
+//   PADB  64 bits, registered here on clk: the transceiver's {PIC PC[8:0],
+//         W[7:0]}, {the ADB line, INT*, SCLK, DIO, ST1, ST0}, who pulls the
+//         line {transceiver, keyboard, mouse}, the keyboard's and the
+//         mouse's engine states[3:0] each, the last command the keyboard
+//         heard[7:0], a count of the line's falling edges[15:0], 6'b0:
+//         does the transceiver run its program, does the ADB Manager's
+//         initialisation get its transactions
+//   PRTC  32 bits: the clock chip's {seconds[7:0], last command[7:0],
+//         transactions[7:0], write protect, test register[7:1]}: did
+//         InitUtil talk to it, is the second ticking
+// and, since plan 5.12.12 item 7 (the internal drive's disk):
+//   PFLP  64 bits, registered here on clk: the loader's {disk in, loading,
+//         double-sided, 800K, tags, DiskCopy, state[2:0], LBA[6:0]}, the
+//         encoder's {track valid, side, state[3:0], slot[3:0], cylinder
+//         [5:0]}, the disk port's words moved[15:0] and the bytes the ROM
+//         has taken from the SWIM[15:0] (valid data reads): is the image
+//         in, is the head's track built, is the ROM reading it
+// and, since plan 5.14 (the external drive):
+//   PFL2  64 bits, registered here on clk: the external drive's loader
+//         and encoder as PFLP's, the drive's 16 bits as PSWM's low word,
+//         and the disk-port words its loader and encoder have moved[15:0]
+// and, since plan 5.15 (writing):
+//   PFWR  64 bits, registered here on clk: the internal drive's decoder
+//         {sectors committed[15:0], fields refused[7:0], arcs[7:0]} and
+//         SD writer {blocks written[15:0], eject flushes[7:0], retries
+//         [3:0], queue depth[3:0]} (all wrapping): did the writes reach
+//         the image, and the card
+// and, since plan 9.8 (SCSI):
+//   PSCS  32 bits, registered here on clk: se30_scsi's dbg {target BSY
+//         [1:0], target REQ, bus REQ, ACK, SEL, RST, ATN, MSG, C/D, I/O,
+//         chip BSY, DRQ, IRQ, a target's hold-off, GLUE waiting for DRQ},
+//         then the disks' io_rd[1:0], io_wr[1:0], sd_ack[1:0] and a count of
+//         sectors moved [9:0]
+// and, since plan 10.4 item 3 (the Disk figure):
+//   PSCT  464 bits, registered here on clk, free-running counters (the
+//         reader differences two reads; MacSE30.sv's meter): {clocks[39:0],
+//         a target BSY[39:0], a target's hold-off[39:0], GLUE holding the
+//         CPU for DRQ[39:0], commands (BSY rises)[23:0], then for HPS reads
+//         {requests[23:0], clocks request to sd_ack's fall summed[39:0],
+//         clocks sd_ack high[39:0], the longest request[23:0]}, then the
+//         same four for writes, then the sectors the write requests carried
+//         [23:0] (since compile 39's multi-block writes)}: is the time the
+//         HPS round trip, the bus, or the Mac
+// and, since plan 10.4 item 4 (the Math figure):
+//   PFPU  408 bits, registered here on clk, free-running counters (the
+//         reader differences two reads: read_probes.tcl fputime): {clocks
+//         [39:0], clocks the CPU spends in bus cycles to the 68882 [39:0],
+//         those cycles [31:0], command CIR writes (one a general FPU
+//         instruction) [31:0], condition CIR writes (FBcc, FScc, FTRAPcc,
+//         FDBcc) [23:0], clocks the 68882 is not idle [39:0], clocks its
+//         APU runs [39:0], SANE calls: _FP68K ($A9EB, Pack 4) [23:0] and
+//         _Elems68K ($A9EC, Pack 5) [23:0], every A-line trap [31:0], the
+//         instruction fetch bus cycles (the I-cache's misses and uncached
+//         fetches) [39:0], the I-cache's hits [39:0]}: is Math's time the
+//         68882's, SANE's integer code, or cache misses
+//   PPRF  the pace's time profile (plan 10.4 item 4): per row of the
+//         instruction timing decoder (tools/time030/pace_rows.txt), while
+//         enabled, the instructions released [31:0], the C16M clocks they
+//         took summed [39:0] (each saturates at 511), their budgets
+//         (Equation 11-2 with the wait states) summed [39:0] and their
+//         instruction fetches' wait states summed [31:0], in a 256-row
+//         block RAM. Source {enable, clear (a toggle), row[7:0]}: clear
+//         zeroes the RAM (256 clocks), enable counts; with enable low the
+//         probe reads the row selected. Probe {row[7:0], the four
+//         counters, clocks enabled[39:0], enabled, clearing}. read_probes
+//         .tcl profile start | stop | read
+//   PSCT, PFPU and PPRF are measurement probes, their questions answered
+//   (plan 10.4 items 3 and 4); they are built only with PERF_PROBES = 1
+//   (MacSE30.sv's SE30_PERF_PROBES), to leave their logic to the features
+//   still to build.  Without them the reader says the bitstream has none.
+// and, since plan 11.3 (the ASC):
+//   PASC  32 bits, registered here on clk: se30_asc's dbg {mode[1:0], $804
+//         [3:0], FIFO A's count [10:0], FIFO B's count [10:0], interrupts
+//         raised [3:0] (wrapping)}
+// and, since plan 10.5 (the SCC):
+//   PSCC  32 bits, registered here on clk: se30_scc's dbg {accesses[11:0]
+//         (wrapping), the register pointer, /INT, MIE, the six visible IPs
+//         {Rx A, Tx A, Ext A, Rx B, Tx B, Ext B}, RR0B}
+// and, since plan 1.16.3 (the 68030's caches):
+//   PCCH  64 bits, registered here on clk: {CDIS*, 0, CACR[13:0]} and the
+//         hits the instruction cache [47:24] and the data cache [23:0] have
+//         answered (each wraps at 2^24): is a cache on, is it hitting
+// and, since plan 5.12.12 item 8 (the first boot's stop at "Welcome to
+// Macintosh"), the CPU's exceptions, one pulse each from the kernel:
+//   PEXC  160 bits: counts of {every exception[15:0], A-line traps[15:0],
+//         interrupts (vectors 24-31)[15:0], F-line[15:0], address errors
+//         [7:0], illegal instructions[7:0], bus errors[7:0], the rest
+//         [7:0]} (the 8-bit ones saturate), then the last 8 vectors that
+//         were neither interrupts nor A-line traps, newest in [7:0]: what
+//         went wrong
+//   PTRP  256 bits: the last 16 A-line trap words, newest in [15:0]: which
+//         Toolbox and OS calls the machine is making
+//   PFLN  192 bits: the last 4 F-line exceptions, {opcode[15:0], its
+//         address[31:0]} each, newest in [47:0]: which FPU instructions the
+//         software issues with no 68882 to answer them (plan 5.12.12 item 8)
 
-    // CPU bus
-    input wire [23:0] cpuAddr,
-    input wire [7:0]  cpuAddrHi,   // cpuAddr[31:24] — 32-bit qualifier
-    input wire        cpuReset_n,    // system/Egret-driven CPU reset (active low)
-    input wire        resetInstr_n,  // 68k RESET-instruction output (active low)
-    input wire [2:0]  cpuFC,
-    input wire        cpuAS_n,
-    input wire        cpuRW,
-    input wire        cpuDTACK_n,
-    input wire        cpuVPA_n,
-    input wire        cpuUDS_n,
-    input wire        cpuLDS_n,
-    input wire [2:0]  cpuIPL_n,
-    input wire [15:0] cpu_din,        // muxed CPU read data (dataControllerDataOut)
-    input wire        cpu_make_berr,
-    input wire [31:0] cpu_berr_frame_pc,
-    input wire [31:0] cpu_exe_pc,
-    input wire [31:0] cpu_tg68_pc,    // LOGICAL prefetch pointer (pre-MMU)
-    input wire [15:0] cpu_exe_opcode,
-    input wire [15:0] cpu_berr_opcode,
-
-    // address decoder selects
-    input wire        selectSCSI,
-    input wire        selectSCSIDMA,
-    input wire        selectRAM,
-    input wire        selectROM,
-    input wire        selectVRAM,
-    input wire        selectVIA,
-    input wire        selectPseudoVIA,
-    input wire        selectASC,
-    input wire        selectAriel,
-    input wire        selectIWM,
-    input wire        selectSCC,
-
-    // SCSI
-    input wire        scsiDREQ,
-    input wire        scsiIRQ,
-    input wire [15:0] scsi_dbg,       // selection: out_en/SEL/BSY/bsy/mounted/data
-    input wire [15:0] scsi_dbg2,      // phases + io handshake
-    input wire [15:0] scsi_dbg4,      // bus-reset count + completion flags
-    input wire [15:0] scsi_dbg5,      // last opcodes
-    input wire [31:0] scsi_dbg_ncr,   // pseudo-DMA engine
-    input wire [31:0] scsi_dbg_ncr2,  // IRQ/deferral machine
-    input wire [31:0] scsi_dbg_wr,    // write-stall snapshot
-    input wire [1:0]  img_mounted,
-    input wire [1:0]  sd_rd,
-    input wire [1:0]  sd_wr,
-    input wire [1:0]  sd_ack,
-
-    // sound (ASC)
-    input wire        asc_irq,
-    input wire signed [15:0] asc_sample_l,
-
-    // video (V8 / Ariel)
-    input wire [7:0]  pvia_video_config,
-    input wire        v8_vblank,
-
-    // BERR investigation (#3 cold-boot reboot loop): the real hardware
-    // bus-error signals (NOT the $8-vector-read inference PEXC/PFR use, which
-    // false-alarms on routine supervisor reads).
-    input wire        cpu_berr,    // asserted BERR to the CPU (fc7_berr | sdma_berr)
-    input wire        fc7_berr,    // FC=7 CPU-space probe BERR (already gated by !AS)
-    input wire        sdma_berr,   // SCSI pseudo-DMA watchdog BERR (the suspected #3 killer)
-
-    // #3 ROM re-init detector
-    input wire        memoryOverlayOn, // ROM overlay active (1 = ROM mapped at $0)
-
-    // PMMU logical/physical for the mode-switch mistranslation capture (2026-06-23)
-    input wire [31:0] cpu_pmmu_log,    // pmmu_addr_log  (LOGICAL fetch addr = A5/jmp target)
-    input wire [31:0] cpu_pmmu_phys,   // pmmu_addr_phys (PHYSICAL translated)
-    // MMU-input forensics latched at the derail (which input is wrong?)
-    input wire [31:0] cpu_pmmu_tc,     // TC register
-    input wire [31:0] cpu_pmmu_crp,    // CRP_lo (root table base)
-    input wire [31:0] cpu_pmmu_wda,    // last walk descriptor ADDRESS read
-    input wire [31:0] cpu_pmmu_wdd,    // last walk descriptor DATA read
-    input wire [31:0] cpu_pmmu_st,     // {11'b0, wstate[4:0], fault_status[15:0]}
-    input wire [15:0] cpu_dout,        // CPU write data (tg68_dout) — table-build store capture
-    input wire [22:0] cpu_memaddr,     // SDRAM word address from addrController (clobber capture)
-    input wire        cpu_ramwe_n,     // _ramWE (active low) — actual SDRAM write strobe
-    input wire        mb_hi_i,         // BUILD#9: motherboard-bank relocation select (sdram_addr[23])
-    input wire        walk_cycle,      // BUILD#10: PMMU walker borrowing the bus
-    input wire        ramOE_n,         // BUILD#10: _ramOE (active low) — SDRAM read strobe
-    input wire        selectUnmapped,  // BUILD#10: addrDecoder selectUnmapped
-    input wire        cpuBusControl    // BUILD#10: CPU owns the SDRAM slot this busCycle
+module dbg_probes #(
+	parameter PERF_PROBES = 0,            // PSCT, PFPU, PPRF: MacSE30.sv's SE30_PERF_PROBES (plan 10.4)
+	parameter PBER = 0,                   // PBER: MacSE30.sv's SE30_PBER (KNOWN ISSUES 8; off by default, Daniel 2026-10-07)
+	parameter BTRACE = 0,                 // PBTD/PBTC: the bus-error trace (KNOWN ISSUES 20), MacSE30.sv's SE30_BTRACE
+	parameter RTRACE = 0,                 // PRTD/PRTC: the format $A replay trace (KNOWN ISSUES 20), MacSE30.sv's SE30_RTRACE
+	parameter JTRACE = 0,                 // PJTD/PJTC: the jump-to-low-memory trace (KNOWN ISSUES 22), MacSE30.sv's SE30_JTRACE
+	parameter LEAN = 0,                   // MacSE30.sv's SE30_LEAN_PROBES: only PBLD, PPEK/PPOK/PPKS and the opt-in
+	                                      //   groups (PBER, BTRACE, PERF) - the rest left out to make room (2026-10-14)
+	parameter LEAN_CPU = 0                // MacSE30.sv's SE30_LEAN_CPU: a lean deck keeps the CPU's own - PIFA, PLAS,
+	                                      //   PSTA, PEXC, PTRP, PFLN: where it is, why it stopped (KNOWN ISSUES 20)
+) (
+	input  wire        clk,
+	input  wire        phi1,
+	input  wire        reset_n,
+	input  wire [31:0] cpu_addr,
+	input  wire  [2:0] cpu_fc,
+	input  wire        cpu_as_n,
+	input  wire        cpu_rw_n,
+	input  wire  [1:0] dsack_n,
+	input  wire        berr,
+	input  wire        halted,
+	input  wire        sdram_ready,
+	input  wire  [3:0] sdram_cap,          // {cap_sel, cap_fail, cap_ok[1:0]} from se30_sdram
+	input  wire [31:0] cap_detail,         // PCAP: {the same four, failures through A[13:0], through B[13:0]} of 65,536 reads each
+	input  wire [31:0] mem_last,           // PMEM: the data of the machine's last acknowledged memory read
+	output wire [31:0] peek_src,           // PPEK's source: {go, hold, we, raw, 3'b0, longword address[24:0]} from the host
+	input  wire [39:0] peek_data,          // PPEK: {operations done[7:0], the longword read (or written; a raw READ's words after a raw experiment)}
+	input  wire [15:0] peek_stat,          // PPKS: {operations done[7:0], 2'b0, raw_ack, hold, req, state[2:0]}
+	output wire [63:0] poke_src,           // PPOK's source: {25'b0, raw chip, DQM force, odd, byte enables[3:0], write data[31:0]}
+	output wire [63:0] raw_src,            // PRAW's source: the SDRAM controller's raw experiment schedule word
+	input  wire        rom_loaded,
+	input  wire [31:0] via_state,         // se30_machine's dbg_via (plan 4.8)
+	input  wire [63:0] cpu_regs,          // PREG: {D6, D7} from the kernel's register file (plan 3.8 item 23)
+	input  wire [63:0] swim_state,        // PSWM: se30_machine's dbg_swim (plan 5.8)
+	input  wire [63:0] adb_state,         // PADB: se30_machine's dbg_adb (plan 6.6)
+	input  wire [31:0] rtc_state,         // PRTC: se30_machine's dbg_rtc (plan 6.6)
+	input  wire [63:0] flp_state,         // PFLP: the floppy's (plan 5.12.12 item 7)
+	input  wire [63:0] flp2_state,        // PFL2: the external drive's (plan 5.14)
+	input  wire [63:0] fwr_state,         // PFWR: the internal drive's writing (plan 5.15)
+	input  wire [56:0] exc_state,         // PEXC, PTRP, PFLN: {an exception taken, its vector, the opcode, its PC} (item 8)
+	input  wire [55:0] berr_state,        // PBER: the PMMU's last fault (tg68k.v's dbg_mmuf)
+	input  wire [159:0] trg_regs,         // PBTT: {D1, A1, A3, A5, A6} live, for the trigger's snapshot (KNOWN ISSUES 20)
+	output wire        trg_hold,          // the trigger fired: hold the machine in reset, memory as it stood
+	output wire  [1:0] coff,              // PCOF: {instruction cache off, data cache off} from the host (KNOWN ISSUES 20)
+	input  wire [63:0] cache_state,       // PCCH: the 68030's caches (plan 1.16.3)
+	input  wire [31:0] scsi_state,        // PSCS: the SCSI bus and the disks' slots (plan 9.8)
+	input  wire [463:0] scsi_meter,       // PSCT: the SCSI disk's time (plan 10.4 item 3)
+	input  wire [31:0] scc_state,         // PSCC: the SCC (plan 10.5)
+	input  wire [31:0] asc_state,         // PASC: the ASC (plan 11.3)
+	input  wire  [1:0] fpu_state,         // PFPU: {the 68882 not idle, its APU running} (plan 10.4 item 4)
+	input  wire [35:0] pace_ev,           // PPRF: {release, decoder row[7:0], clocks[8:0], budget[9:0], fetch wait states[7:0]} (plan 10.4 item 4)
+	input  wire [96:0] rpl_frame,         // PRTD: tg68k.v's dbg_rpr (KNOWN ISSUES 20)
+	input  wire [106:0] rpl_kwrite,       // PRTD: tg68k.v's dbg_rpk
+	input  wire [60:0] rpl_sdram,         // PRTD: se30_sdram.v's dbg_wr (clk_mem, steady between pairs)
+	input  wire [160:0] jt_tap,           // PJTD: tg68k.v's dbg_jtp (KNOWN ISSUES 22)
+	input  wire [160:0] jt_etap           // PJTD: tg68k.v's dbg_jte
 );
 
-    // ---- PADR / PSTA / PACT: where is the CPU, what bus state, is it alive
+	reg        as_q = 1;
+	reg [31:0] pifa_r = 0, plas_r = 0, pact_r = 0;
+	reg  [2:0] fc_r = 0;
+	reg        rw_r = 1, berr_seen = 0, berr_q = 0;
+	reg  [1:0] dsack_r = 2'b11;
+	reg [15:0] berr_cnt = 0, irq1_cnt = 0, irq2_cnt = 0;
 
-    reg cpuAS_n_d;
-    always @(posedge clk) cpuAS_n_d <= cpuAS_n;
+	always @(posedge clk) if (phi1) begin
+		as_q <= cpu_as_n;
+		if (!cpu_as_n && as_q) begin                       // a cycle begins
+			plas_r <= cpu_addr; fc_r <= cpu_fc; rw_r <= cpu_rw_n;
+			pact_r <= pact_r + 1'd1;
+			if (cpu_fc == 3'd6) pifa_r <= cpu_addr;
+			if (cpu_fc == 3'd7 && cpu_addr[3:1] == 3'd1) irq1_cnt <= irq1_cnt + 1'd1;
+			if (cpu_fc == 3'd7 && cpu_addr[3:1] == 3'd2) irq2_cnt <= irq2_cnt + 1'd1;
+		end
+		if (!cpu_as_n && dsack_n != 2'b11) dsack_r <= dsack_n;
+	end
+	// BERR at every clock, not on phi1: GLUE's timeout raises it after a phi1
+	// edge and the wrapper ends the cycle at the next phi2 edge, so it lasts
+	// one clock and a phi1 sampler never saw one (KNOWN ISSUES 10, 2026-10-05;
+	// sim/system berrtest counts both ways)
+	always @(posedge clk) begin
+		if (berr) berr_seen <= 1;
+		if (berr && !berr_q) berr_cnt <= berr_cnt + 1'd1;   // once per assertion
+		berr_q <= berr;
+	end
 
-    reg [31:0] padr_r;
-    always @(posedge clk) padr_r <= {8'd0, cpuAddr};
+	wire [31:0] psta = {fc_r, rw_r, dsack_r, berr_seen, halted, sdram_ready, rom_loaded, reset_n, sdram_cap, 1'b0, berr_cnt};
 
-    // PSTA layout:
-    //   [24]=AS_n [23:21]=IPL_n [20]=scsiIRQ [19]=scsiDREQ [18]=selSCSIDMA
-    //   [17]=selSCSI [16]=selVRAM [15]=selROM [14]=selRAM [13]=selASC
-    //   [12]=selAriel [11]=selPseudoVIA [10]=selVIA [9]=selIWM [8]=selSCC
-    //   [7]=VPA_n [6]=DTACK_n [5]=LDS_n [4]=UDS_n [3]=RW [2:0]=FC
-    reg [31:0] psta_r;
-    always @(posedge clk)
-        psta_r <= {7'd0, cpuAS_n, cpuIPL_n, scsiIRQ, scsiDREQ,
-                   selectSCSIDMA, selectSCSI, selectVRAM, selectROM, selectRAM,
-                   selectASC, selectAriel, selectPseudoVIA, selectVIA,
-                   selectIWM, selectSCC,
-                   cpuVPA_n, cpuDTACK_n, cpuLDS_n, cpuUDS_n, cpuRW, cpuFC};
+	// which bitstream this is (the header's PBLD)
+	wire [31:0] build_tag_w;
+	build_tag build_tag_inst (.tag(build_tag_w));
 
-    reg [31:0] as_cycles;
-    always @(posedge clk)
-        if (cpuAS_n_d && !cpuAS_n) as_cycles <= as_cycles + 32'd1;
+	altsource_probe #(
+		.instance_id ("PBLD"), .probe_width (32), .source_width (1),
+		.sld_auto_instance_index ("YES")
+	) cp_pbld (.probe(build_tag_w), .source(), .source_clk(clk), .source_ena(1'b1));
 
-    altsource_probe #(
-        .instance_id ("PADR"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_padr (.probe(padr_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	generate if (!LEAN || LEAN_CPU) begin : g_pifa
+		altsource_probe #(
+			.instance_id ("PIFA"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pifa (.probe(pifa_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PSTA"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_psta (.probe(psta_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	generate if (!LEAN || LEAN_CPU) begin : g_plas
+		altsource_probe #(
+			.instance_id ("PLAS"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_plas (.probe(plas_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PACT"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pact (.probe(as_cycles), .source(), .source_clk(clk), .source_ena(1'b1));
+	generate if (!LEAN || LEAN_CPU) begin : g_psta
+		altsource_probe #(
+			.instance_id ("PSTA"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_psta (.probe(psta), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PIFA / PIFD: instruction-fetch sampler (the remote disassembler)
-    // PIFA captures cpuAddr ONLY at real instruction-fetch cycles (AS falling
-    // edge, read, FC in {2,6}); repeated JTAG samples of a stable wedge loop
-    // histogram its PCs. PIFA[31:24] = wrap8 IF count (frozen = CPU wedged in
-    // a zero-fetch state; advancing = loop alive).
-    wire if_cycle = cpuAS_n_d && !cpuAS_n && cpuRW &&
-                    (cpuFC == 3'b010 || cpuFC == 3'b110);
-    reg [7:0]  if_cnt;
-    reg [23:0] if_addr;
-    always @(posedge clk)
-        if (if_cycle) begin
-            if_addr <= cpuAddr;
-            if_cnt  <= if_cnt + 8'd1;
-        end
-    reg [31:0] pifa_r;
-    always @(posedge clk) pifa_r <= {if_cnt, if_addr};
+	// the test manager's registers (the header's PREG): one register stage
+	// off the kernel's register file
+	reg [63:0] preg_r = 0;
+	always @(posedge clk) preg_r <= cpu_regs;
 
-    // PIFD: live atomic {IF addr[15:0], fetched data[15:0]} pair, committed
-    // at the END of the fetch bus cycle (AS rising edge), when the muxed
-    // read data is valid and held. Repeated samples + scripts/loop_disasm.py
-    // reconstruct RAM code we cannot otherwise read (the lbmactwo technique
-    // that decoded the System 7 TIB settle loop).
-    reg        ifd_wait;
-    reg [15:0] ifd_addr;
-    reg [31:0] pifd_pair;
-    always @(posedge clk) begin
-        if (if_cycle) begin
-            ifd_wait <= 1'b1;
-            ifd_addr <= cpuAddr[15:0];
-        end else if (ifd_wait && !cpuAS_n_d && cpuAS_n) begin // AS rose: cycle done
-            pifd_pair <= {ifd_addr, cpu_din};
-            ifd_wait  <= 1'b0;
-        end
-    end
-    reg [31:0] pifd_r;
-    always @(posedge clk) pifd_r <= pifd_pair;
+	generate if (!LEAN) begin : g_preg
+		altsource_probe #(
+			.instance_id ("PREG"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_preg (.probe(preg_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PIFA"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pifa (.probe(pifa_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	// the SWIM and its drive (the header's PSWM): one register stage
+	reg [63:0] pswm_r = 0;
+	always @(posedge clk) pswm_r <= swim_state;
 
-    altsource_probe #(
-        .instance_id ("PIFD"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pifd (.probe(pifd_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	generate if (!LEAN) begin : g_pswm
+		altsource_probe #(
+			.instance_id ("PSWM"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pswm (.probe(pswm_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PEXC / PEX2 / PEX3: exception-vector latches ----------------------
-    // vec_fetch fires on a supervisor read of the low vector table
-    // ($000008-$000024: buserr=2, addrerr=3, ILLEGAL=4, div0=5, CHK=6,
-    // TRAPV=7, priv=8, trace=9). Line-A ($28) and line-F ($2C) are EXCLUDED:
-    // the Mac OS dispatches every system call through line-A, which would
-    // overwrite the interesting fatal vector thousands of times a second.
-    // The vector read happens while if_addr still holds the faulting
-    // instruction's fetch address.
-    //   PEXC (rolling, last fatal) = {if_addr[23:0], vec#[3:0], cnt wrap4}
-    //   PEX2 (STICKY, first ILLEGAL vec 4) = pifd_pair at the fault =
-    //        {fetch addr16, OPCODE16} of the last completed fetch
-    //   PEX3 (STICKY, first ILLEGAL) = {if_addr[23:0], illegal_cnt[7:0]}
-    // Note: the boot ROM's hardware probes take INTENTIONAL bus errors and
-    // a soft restart re-runs them — hence rolling for PEXC but sticky
-    // first-ILLEGAL for PEX2/PEX3 (the Sad Mac 0F/0003 class).
-    // cpuAddrHi == 0 qualifier: without it, 32-bit device probes (e.g. the
-    // ROM's $FE000010 PDS slot read) alias into the low vector window on the
-    // 24-bit cpuAddr slice and fire false "exceptions".
-    wire vec_fetch = cpuAS_n_d && !cpuAS_n && cpuRW &&
-                     cpuFC[2] && (cpuFC[1:0] != 2'b11) &&
-                     (cpuAddrHi == 8'd0) &&
-                     (cpuAddr[23:6] == 18'd0) &&
-                     (cpuAddr[5:0] >= 6'h08) && (cpuAddr[5:0] <= 6'h24);
-    wire illegal_fetch = vec_fetch && (cpuAddr[5:2] == 4'd4);
-    reg [3:0]  vec_cnt     = 4'd0;
-    reg [7:0]  illegal_cnt = 8'd0;
-    reg        illegal_seen = 1'b0;
-    reg [31:0] pexc_r = 32'd0;
-    reg [31:0] pex2_r = 32'd0;
-    reg [31:0] pex3_r = 32'd0;
-    always @(posedge clk) begin
-        if (vec_fetch) begin
-            pexc_r  <= {if_addr, cpuAddr[5:2], vec_cnt + 4'd1};
-            vec_cnt <= vec_cnt + 4'd1;
-        end
-        if (illegal_fetch) begin
-            if (illegal_cnt != 8'hFF) illegal_cnt <= illegal_cnt + 8'd1;
-            if (!illegal_seen) begin
-                illegal_seen <= 1'b1;
-                pex2_r <= pifd_pair;
-                pex3_r <= {if_addr, 8'd1};
-            end else
-                pex3_r[7:0] <= illegal_cnt + 8'd1;
-        end
-    end
+	// the ADB and the clock chip (the header's PADB, PRTC)
+	reg [63:0] padb_r = 0;
+	reg [31:0] prtc_r = 0;
+	always @(posedge clk) begin padb_r <= adb_state; prtc_r <= rtc_state; end
 
-    altsource_probe #(
-        .instance_id ("PEXC"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pexc (.probe(pexc_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	generate if (!LEAN) begin : g_padb
+		altsource_probe #(
+			.instance_id ("PADB"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_padb (.probe(padb_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PEX2"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pex2 (.probe(pex2_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	generate if (!LEAN) begin : g_prtc
+		altsource_probe #(
+			.instance_id ("PRTC"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_prtc (.probe(prtc_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PEX3"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pex3 (.probe(pex3_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	// the CPU's exceptions (the header's PEXC, PTRP): one pulse per
+	// exception from the kernel, with its vector number and the opcode
+	wire        exc_take = exc_state[56];
+	wire  [7:0] exc_vec  = exc_state[55:48];
+	wire [15:0] exc_opc  = exc_state[47:32];
+	wire [31:0] exc_pc   = exc_state[31:0];
+	wire       exc_irq  = (exc_vec >= 8'd24) && (exc_vec <= 8'd31);   // spurious and the autovectors
+	reg [15:0] n_exc = 0, n_aline = 0, n_irq = 0, n_fline = 0;
+	reg  [7:0] n_addr = 0, n_ill = 0, n_berr = 0, n_other = 0;
+	reg [63:0] exc_ring = 0;                  // the last 8 vectors, not interrupts or A-line, newest [7:0]
+	reg [255:0] trp_ring = 0;                 // the last 16 A-line trap words, newest [15:0]
+	reg [191:0] fln_ring = 0;                 // the last 4 F-line exceptions {opcode, PC}, newest [47:0]
+	always @(posedge clk) if (exc_take) begin
+		n_exc <= n_exc + 1'd1;
+		if (exc_vec == 8'd10) begin
+			n_aline  <= n_aline + 1'd1;
+			trp_ring <= {trp_ring[239:0], exc_opc};
+		end else if (exc_irq) n_irq <= n_irq + 1'd1;
+		else begin
+			exc_ring <= {exc_ring[55:0], exc_vec};
+			case (exc_vec)
+				8'd11:   begin n_fline <= n_fline + 1'd1; fln_ring <= {fln_ring[143:0], exc_opc, exc_pc}; end
+				8'd3:    if (n_addr  != 8'hFF) n_addr  <= n_addr  + 1'd1;
+				8'd4:    if (n_ill   != 8'hFF) n_ill   <= n_ill   + 1'd1;
+				8'd2:    if (n_berr  != 8'hFF) n_berr  <= n_berr  + 1'd1;
+				default: if (n_other != 8'hFF) n_other <= n_other + 1'd1;
+			endcase
+		end
+	end
 
-    // ---- PFR0-3: restart flight recorder, rev 2 ------------------------------
-    // Findings from rev 1: the mid-boot restart asserts NO reset line and does
-    // NOT execute RESET — it is a software transfer into ROM init. Leading
-    // theory: a deterministic SCSI bus error near dack=14592 is "handled" by
-    // the OS, but TG68's bus-fault frame is malformed, so the handler's RTE
-    // lands at garbage (ROM init). This rev captures exactly that:
-    //   * arms only after 4096 instruction fetches (rev-1 froze on the
-    //     core-load reset with an empty trail)
-    //   * cause 1/2 (reset-line falls) kept, gated by armed
-    //   * cause 4: BUS-ERROR vector fetch while dack_beats > 14000 — the
-    //     death-adjacent bus error. Freezes the pre-trail {pc0=faulting IF,
-    //     pc1=previous IF}, then waits for the handler's RTE opcode ($4E73)
-    //     and captures the 2 fetch addresses that follow = WHERE RTE LANDED.
-    // Readout: PFR0={0,frozen,cause,pre_pc0} PFR1={rst_falls,instr_falls,pre_pc1}
-    //          PFR2={0,rte_caught,rte_pc0} PFR3={berr_trig_count,rte_pc1}
-    // ---- PFR0-3 REPURPOSED (2026-06-21): kernel-signal first-fault capture -------
-    // The external-bus recorder only ever caught post-derail garbage (this bug
-    // storms within a few instructions of the fault). Instead latch the CPU
-    // KERNEL's own fault state on the FIRST make_berr (clean, before any derail),
-    // via the new tg68k taps. A short delay after the make_berr rising edge lets
-    // berr_frame_pc settle (it updates at exception dispatch). Readout:
-    //   PFR0 = berr_frame_pc            (stacked PC = where the handler RTE resumes)
-    //   PFR1 = exe_pc                   (faulting instr start; correct next=exe_pc+len)
-    //   PFR2 = {exe_opcode, opcode}     (which tap holds the faulting instr vs prefetch)
-    //   PFR3 = {berr_trigs[7:0], 23'd0, frozen}   (berr_trigs>1 => first fault derailed)
-    // ---- BUS-TXN TRACE (2026-06-22): the access pattern INTO the derail ---------
-    // The derail (ROM $A416B8 MMU-setup -> physical $9FE87x) has NO make_berr and NO
-    // illegal. To tell a VECTORED EXCEPTION (stack-frame writes + a vector read at
-    // VBR+vecnum*4) from a register/rts jump, capture the last 3 bus transactions
-    // {addr,FC,RW} before the high-RAM program fetch. A supervisor-data read whose
-    // address = vecnum*4 (VBR is still 0 here, set later at $A4170E) names the vector
-    // -> Sad Mac $0F suggests vector 15 (uninitialised interrupt). Armed after 1st fault.
-    // DECISIVE TEST: latch the kernel's LOGICAL exe_pc at the derail. If it is in ROM
-    // ($A4xxxx) while the physical bus fetch (derail_addr) is high-RAM $9FExxx, the MMU
-    // is mistranslating a ROM-logical fetch to a high-RAM physical page. If exe_pc is
-    // itself $9FExxx, the logical PC genuinely derailed (control-flow corruption).
-    reg [27:0] tx0 = 28'd0;                             // {addr[23:0], FC[2:0], RW}
-    reg [23:0] derail_addr = 24'd0;
-    reg [31:0] derail_exe_pc = 32'd0;
-    reg [31:0] derail_tg68_pc = 32'd0;                  // LOGICAL prefetch pointer at the derail
-    reg [31:0] derail_pmmu_log  = 32'd0;                // pmmu_addr_log  at derail (= A5/jmp target)
-    reg [31:0] derail_pmmu_phys = 32'd0;                // pmmu_addr_phys at derail (kernel-side cross-check)
-    reg [31:0] derail_tc = 32'd0, derail_crp = 32'd0;   // TC + CRP_lo at derail (which MMU input is wrong?)
-    reg [31:0] derail_wda = 32'd0, derail_wdd = 32'd0;  // walk descriptor addr + data the walk actually read
-    reg [31:0] derail_st  = 32'd0;                      // {wstate, fault_status} at derail
-    reg        pc_armed = 1'b0, pc_frozen = 1'b0;
-    reg [7:0]  bf_trigs = 8'd0;
-    reg        mberr_d = 1'b0;
-    wire bus_cyc  = cpuAS_n_d && !cpuAS_n;                  // any bus cycle (AS falling)
-    wire hiram_pf = bus_cyc && cpuRW && (cpuFC == 3'b010 || cpuFC == 3'b110) &&
-                    (cpuAddr[23:20] >= 4'h4 && cpuAddr[23:20] <= 4'h9);
-    always @(posedge clk) begin
-        mberr_d <= cpu_make_berr;
-        if (cpu_make_berr && !mberr_d) begin                  // make_berr rising edge
-            if (bf_trigs != 8'hFF) bf_trigs <= bf_trigs + 8'd1;
-            pc_armed <= 1'b1;                                  // arm after the first fault
-        end
-        if (bus_cyc && pc_armed && !pc_frozen) begin
-            if (hiram_pf) begin
-                pc_frozen        <= 1'b1;                     // freeze: tx0 = last txn into derail
-                derail_addr      <= cpuAddr[23:0];           // PHYSICAL fetch addr ($9FEE40)
-                derail_exe_pc    <= cpu_exe_pc;              // LOGICAL exe_pc (executing instr)
-                derail_tg68_pc   <= cpu_tg68_pc;             // LOGICAL prefetch pointer (was unreliable)
-                // 2026-06-23: latch the kernel PMMU log/phys at the SAME proven trigger.
-                // pmmu_addr_log = the derailing fetch's LOGICAL addr = A5/jmp target,
-                // captured whether A5 is correct (ROM/alias) OR corrupted (any value).
-                derail_pmmu_log  <= cpu_pmmu_log;
-                derail_pmmu_phys <= cpu_pmmu_phys;
-                derail_tc  <= cpu_pmmu_tc;   // is TC = $80F84500 (oracle)?
-                derail_crp <= cpu_pmmu_crp;  // is CRP_lo = $9FE820 (oracle 10M)?
-                derail_wda <= cpu_pmmu_wda;  // did the walk read root[10] @ $9FE870?
-                derail_wdd <= cpu_pmmu_wdd;  // did it read 7FFFFC19/00A00000?
-                derail_st  <= cpu_pmmu_st;   // walk state + fault status
-            end else begin
-                tx0 <= {cpuAddr[23:0], cpuFC, cpuRW};
-            end
-        end
-    end
+	generate if (!LEAN || LEAN_CPU) begin : g_pexc
+		altsource_probe #(
+			.instance_id ("PEXC"), .probe_width (160), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pexc (.probe({n_exc, n_aline, n_irq, n_fline, n_addr, n_ill, n_berr, n_other, exc_ring}),
+		           .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // PMMU mistranslation capture: derail_pmmu_log/phys are latched in the proven
-    // hiram_pf freeze above (PFR2 = pmmu_addr_log = A5/jmp target; PRT3 = pmmu_addr_phys).
+	generate if (!LEAN || LEAN_CPU) begin : g_ptrp
+		altsource_probe #(
+			.instance_id ("PTRP"), .probe_width (256), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_ptrp (.probe(trp_ring), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- BUILD #8: write-STROBE commit confirmation (does _ramWE/sdram_we fire?) ----
-    // Build #7 pinned: exactly 1 CPU write of $000B to SDRAM word $0FF720 (= $9FEE40
-    // root[8] hi-word), but the walker/derail READS $0000 back. Ruled out: overwrite
-    // (cw_cnt=1), download (writes SDRAM $5/6/7xxxxx), SDRAM aliasing (unique bank/row/
-    // col over addr[22:0]), decode range-gating (_ramWE not range-gated). REMAINING:
-    // does the SDRAM write strobe (_ramWE => sdram_we) actually ASSERT for that write
-    // (= commit), or is it DROPPED (cpuBusControl low / bus not granted)?
-    //   we_fired/we_cnt/we_data: _ramWE asserted (cpu_ramwe_n low) while memoryAddr==
-    //     $0FF720 -> the SDRAM write committed. we_fired=0 => write silently dropped.
-    //   rd_memaddr: the READ of $9FEE40's SDRAM word -> confirms read targets $0FF720
-    //     (closes the read-maps-elsewhere possibility).
-    // BUILD #9 (2026-06-24): relocating the bank to the upper 16MB did NOT change the
-    // derail (still reads 0000) -> the write-loss FOLLOWS the motherboard bank logically,
-    // not physically. Disambiguate: (1) is the relocation even active at runtime —
-    // wr_mbhi/rd_mbhi latch mb_hi at the table-build write and at the $9FEE40 read (both
-    // must be 1 for the fix to be in effect); (2) the WALKER'S OWN descriptor read —
-    // wda_l/wdd_l latch cpu_pmmu_wda/wdd (addr it read + data it got) for the derailing
-    // walk, independent of the CPU read path.
-    reg [31:0] c0=0, c1=0, c2=0;           // ring {cpuAddr[15:0], data} of writes to $0FF720
-    reg [31:0] c0_cpa=0, c1_cpa=0;          // full cpuAddr (PHYSICAL) of the last 2 writes
-    reg [15:0] cw_cnt=0;
-    reg        we_fired=0; reg [15:0] we_cnt=0; reg [15:0] we_data=0;  // BUILD#8: _ramWE strobe to $0FF720
-    reg        rd_seen=0; reg [15:0] rd_data=0; reg [31:0] rd_cpa=0; reg [22:0] rd_memaddr=0;
-    reg        wr_mbhi=0, rd_mbhi=0;        // BUILD#9: mb_hi at the write / at the read (fix active?)
-    reg [31:0] wda_l=0, wdd_l=0;            // BUILD#9: walker's last descriptor addr / data (live until freeze)
-    // BUILD #10 (2026-06-24): RTL read says the walk read SHOULD decode as selectRAM and
-    // return $000B, yet the walker gets $0000. OBSERVE the walk read of $9FEE40 directly:
-    // its decode (selectRAM/ROM/VRAM/Unmapped), whether cpuBusControl & _ramOE (SDRAM read
-    // strobe) actually assert, mb_hi, and the SDRAM word. Tells if the walk read reaches RAM.
-    reg        walk_seen=0, walk_busctl=0, walk_ramoe=0;   // sticky over the walk read of $9FEE40
-    reg        walk_sRAM=0, walk_sROM=0, walk_sVRAM=0, walk_sUnm=0, walk_mbhi=0;
-    reg [22:0] walk_memaddr=0;
-    // BUILD #11: split read-mistimed vs write-lost — watch din across the whole walk-read
-    // window. If din EVER == $000B during the $9FEE40 walk read, the SDRAM held the data and
-    // the walker latched too early (read-mistimed). If din stays 0, the write was lost.
-    reg [15:0] walk_din_or=0;    // OR of din across the walk read of $9FEE40
-    reg        walk_saw_b=0;     // din == $000B seen during the walk read
-    wire wr720 = cpuAS_n_d && !cpuAS_n && !cpuRW && selectRAM && (cpu_memaddr==23'h0FF720);
-    wire we720 = (cpu_memaddr==23'h0FF720) && !cpu_ramwe_n;  // BUILD#8: _ramWE asserted addressing $0FF720
-    wire rd40  = cpuAS_n_d && !cpuAS_n &&  cpuRW && (cpuAddrHi==8'd0) && (cpuAddr[23:1]==23'h4FF720); // CPU $9FEE40/41
-    wire walk_rd = walk_cycle && (cpuAddr[23:1]==23'h4FF720);   // BUILD#10: walker reading root[8] hi-word $9FEE40
-    wire _unused_log = |cpu_pmmu_log;
-    always @(posedge clk) begin
-        if (!pc_frozen) begin
-            if (wr720) begin
-                c2<=c1; c1<=c0; c0<={cpuAddr[15:0],cpu_dout};
-                c1_cpa<=c0_cpa; c0_cpa<={cpuAddrHi,cpuAddr};
-                wr_mbhi<=mb_hi_i;
-                if (cw_cnt!=16'hFFFF) cw_cnt<=cw_cnt+16'd1;
-            end
-            if (we720) begin
-                we_fired<=1'b1; we_data<=cpu_dout;
-                if (we_cnt!=16'hFFFF) we_cnt<=we_cnt+16'd1;
-            end
-            if (rd40) begin rd_seen<=1'b1; rd_data<=cpu_din; rd_cpa<={cpuAddrHi,cpuAddr}; rd_memaddr<=cpu_memaddr; rd_mbhi<=mb_hi_i; end
-            if (walk_rd) begin
-                walk_seen<=1'b1;
-                walk_sRAM<=selectRAM; walk_sROM<=selectROM; walk_sVRAM<=selectVRAM; walk_sUnm<=selectUnmapped;
-                walk_mbhi<=mb_hi_i; walk_memaddr<=cpu_memaddr;
-                if (cpuBusControl) walk_busctl<=1'b1;   // sticky: CPU SDRAM slot occurred during the walk read
-                if (!ramOE_n)      walk_ramoe<=1'b1;    // sticky: _ramOE (SDRAM read strobe) asserted
-                walk_din_or <= walk_din_or | cpu_din;   // BUILD#11: any data that appeared on the bus
-                if (cpu_din == 16'h000B) walk_saw_b <= 1'b1;
-            end
-            wda_l<=cpu_pmmu_wda; wdd_l<=cpu_pmmu_wdd;   // freeze at derail = the derailing walk
-        end
-    end
+	// PFLN rides with RTRACE in a lean build (KNOWN ISSUES 20, 2026-10-15:
+	// the Mac environment's F-line bomb - its opcode and PC)
+	generate if (!LEAN || RTRACE || LEAN_CPU) begin : g_pfln
+		altsource_probe #(
+			.instance_id ("PFLN"), .probe_width (192), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pfln (.probe(fln_ring), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PFR0"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pfr0 (.probe({bf_trigs[5:0], pc_armed, pc_frozen, derail_addr}), .source(), .source_clk(clk), .source_ena(1'b1));
-    altsource_probe #(
-        .instance_id ("PFR1"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pfr1 (.probe(derail_exe_pc), .source(), .source_clk(clk), .source_ena(1'b1));
-    altsource_probe #(
-        .instance_id ("PFR2"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pfr2 (.probe(derail_pmmu_log), .source(), .source_clk(clk), .source_ena(1'b1));  // REPURPOSED: A5/jmp-target logical at derail
-    altsource_probe #(
-        .instance_id ("PFR3"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pfr3 (.probe({4'd0, tx0}), .source(), .source_clk(clk), .source_ena(1'b1));
+	// PBER (KNOWN ISSUES 8, 2026-10-05): the last four bus-error exceptions,
+	// newest in [103:0], each {opcode[15:0], PC[31:0], tg68k.v's dbg_mmuf
+	// as the exception is taken[55:0]} - the PMMU's fault address, its
+	// MMUSR-coded status, FC, read/write, an instruction fetch, and which
+	// kind of bus error was pending - then a 16-bit count of them (wraps).
+	// About 1,405 ALMs, so built only with PBER = 1 (MacSE30.sv's
+	// SE30_PBER): its question is answered (KNOWN ISSUES 8 was the kernel's
+	// combinational loop), and it is kept for the next unexplained bus
+	// error, traded for other probes in that debug build.
+	generate if (PBER) begin : g_pber
+		reg [415:0] ber_ring = 0;
+		reg  [15:0] n_ber = 0;
+		always @(posedge clk) if (exc_take && exc_vec == 8'd2) begin
+			ber_ring <= {ber_ring[311:0], exc_opc, exc_pc, berr_state};
+			n_ber    <= n_ber + 1'd1;
+		end
 
-    // (PBER/PBEA bus-error probes removed 2026-06-14 — they PROVED #3 is not a
-    // bus error: sdma_berr never fired, cpu_berr was 100% routine fc7 probes, and
-    // there was no BERR->reset correlation. Their probe budget is reused by the
-    // PRC0/PRT re-init trail below. cpu_berr/fc7_berr/sdma_berr inputs are now
-    // unused here; PSDT.berr_fires + PEXC still cover bus-error visibility.)
+		altsource_probe #(
+			.instance_id ("PBER"), .probe_width (432), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pber (.probe({n_ber, ber_ring}), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PRC0 / PRT1-3: #3 reboot isolation (SCSI-abort trail + init entry) ----
-    // The reboot has NO clean HW signature (no _cpuReset/RESET/BERR/overlay), and
-    // address-based boot-entry detection missed (cold boot runs the overlay at
-    // $00008C, the restart re-enters at an unknown high-ROM point). So capture two
-    // complementary things, address-independently:
-    //  (1) SCSI-ABORT PC TRAIL — freeze the 2 most recent IF PCs at the 2nd SCSI
-    //      bus reset (dbg_rst_count = scsi_dbg4[15:8] increments). The driver
-    //      asserts RST when it ABORTS a transfer; that abort is the prime suspect
-    //      for what drives the System restart. PRT1 = CPU PC asserting the reset,
-    //      PRT2 = the fetch before it -> disassemble = the SCSI driver abort path.
-    //  (2) BOOT-INIT ENTRY BY OPCODE — detect `move.w #$2700,sr` ($46FC then
-    //      $2700) in the fetch stream (the init's first instruction, wherever it
-    //      enters). sr2700_cnt = how many inits ran (cold boot = 1; +1 if the
-    //      reboot re-runs SR setup); PRT3 = the latest such entry PC = where init
-    //      (re-)enters. (Replaced the address-based PRC0/PRT.)
-    wire fetch_cplt = ifd_wait && !cpuAS_n_d && cpuAS_n;   // a fetch completed (PIFD commit pt)
-    reg [15:0] op_prev = 16'd0;
-    reg [23:0] pc_prev = 24'd0, pc_prev2 = 24'd0;
-    reg [7:0]  sr2700_cnt = 8'd0;
-    reg [23:0] sr_entry = 24'd0;          // latest move#$2700,sr PC (the init entry)
-    reg [7:0]  rstc_d = 8'd0, busrst_cnt = 8'd0;
-    reg        trail_frozen = 1'b0;
-    reg [23:0] trail_pc1 = 24'd0, trail_pc2 = 24'd0;
-    always @(posedge clk) begin
-        // (2) opcode-based boot-init detection (address-independent)
-        if (fetch_cplt) begin
-            if (op_prev == 16'h46FC && cpu_din == 16'h2700) begin
-                if (sr2700_cnt != 8'hFF) sr2700_cnt <= sr2700_cnt + 8'd1;
-                sr_entry <= pc_prev;       // pc_prev = PC of the $46FC = init entry
-            end
-            op_prev  <= cpu_din;
-            pc_prev2 <= pc_prev;
-            pc_prev  <= if_addr;
-        end
-        // (1) SCSI bus-reset PC trail
-        rstc_d <= scsi_dbg4[15:8];
-        if (scsi_dbg4[15:8] != rstc_d) begin       // a SCSI bus reset occurred
-            if (busrst_cnt != 8'hFF) busrst_cnt <= busrst_cnt + 8'd1;
-            if (busrst_cnt >= 8'd1 && !trail_frozen) begin   // freeze at the 2nd
-                trail_frozen <= 1'b1;
-                trail_pc1 <= if_addr;
-                trail_pc2 <= pc_prev;
-            end
-        end
-    end
-    reg [31:0] prc_r, pt1_r, pt2_r, pt3_r;
-    always @(posedge clk) begin
-        prc_r <= {busrst_cnt, sr2700_cnt, 15'd0, trail_frozen};
-        pt1_r <= {8'd0, trail_pc1};
-        pt2_r <= {8'd0, trail_pc2};
-        pt3_r <= {8'd0, sr_entry};
-    end
+	// The bus-error TRACE (KNOWN ISSUES 20, 2026-10-13): A/UX's page faults
+	// are bus errors too, hundreds a second, so PBER's four entries never
+	// hold the one that killed the Mac environment.  Two rings in block RAM:
+	//   all:      every vector-2 exception, 256 entries, {opcode[15:0],
+	//             PC[31:0], berr_state[55:0] (the PMMU's last fault), the
+	//             fault's sequence number[23:0]};
+	//   external: only those with the bus BERR pending (GLUE refused the
+	//             access - rare under A/UX, the likeliest fatal one), 32
+	//             entries, {opcode, PC, 8'b0, the bus address at BERR[31:0],
+	//             4'b0, FC[2:0], read, 8'b0, sequence number[23:0]}.
+	// Read by scripts/read_btrace.tcl: PBTD's source {ring, row[7:0]} picks
+	// the entry its probe shows; PBTC = {all count[23:0], external count
+	// [15:0], all write pointer[7:0], external write pointer[4:0], 3'b0}.
+	generate if (BTRACE) begin : g_btrace
+		reg [127:0] bt_mem [0:255];
+		reg [127:0] bx_mem [0:31];
+		reg   [7:0] bt_wp = 0;
+		reg   [4:0] bx_wp = 0;
+		reg  [23:0] n_bt = 0;
+		reg  [15:0] n_bx = 0;
+		reg  [31:0] bx_addr = 0;              // the bus address, FC and direction as BERR asserted
+		reg   [2:0] bx_fc = 0;
+		reg         bx_rd = 0, berr_q = 0;
+		reg [127:0] bt_q = 0, bx_q = 0;
+		wire  [9:0] bt_src;
+		wire        is_ext = berr_state[54];
+		always @(posedge clk) begin
+			berr_q <= berr;
+			if (berr && !berr_q) begin bx_addr <= cpu_addr; bx_fc <= cpu_fc; bx_rd <= cpu_rw_n; end
+			if (exc_take && exc_vec == 8'd2) begin
+				bt_mem[bt_wp] <= {exc_opc, exc_pc, berr_state, n_bt};
+				bt_wp <= bt_wp + 1'd1;
+				n_bt  <= n_bt + 1'd1;
+				if (is_ext) begin
+					bx_mem[bx_wp] <= {exc_opc, exc_pc, 8'd0, bx_addr, 4'd0, bx_fc, bx_rd, 8'd0, n_bt};
+					bx_wp <= bx_wp + 1'd1;
+					n_bx  <= n_bx + 1'd1;
+				end
+			end
+			bt_q <= bt_mem[bt_src[7:0]];
+			bx_q <= bx_mem[bt_src[4:0]];
+		end
+		altsource_probe #(
+			.instance_id ("PBTD"), .probe_width (128), .source_width (10),
+			.sld_auto_instance_index ("YES")
+		) cp_pbtd (.probe(bt_src[9] ? bx_q : bt_q), .source(bt_src), .source_clk(clk), .source_ena(1'b1));
+		altsource_probe #(
+			.instance_id ("PBTC"), .probe_width (56), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pbtc (.probe({n_bt, n_bx, bt_wp, bx_wp, 3'b0}), .source(), .source_clk(clk), .source_ena(1'b1));
 
-    altsource_probe #(
-        .instance_id ("PRC0"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_prc0 (.probe(prc_r), .source(), .source_clk(clk), .source_ena(1'b1));
-    altsource_probe #(
-        .instance_id ("PRT1"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_prt1 (.probe(pt1_r), .source(), .source_clk(clk), .source_ena(1'b1));
-    altsource_probe #(
-        .instance_id ("PRT2"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_prt2 (.probe(pt2_r), .source(), .source_clk(clk), .source_ena(1'b1));
-    altsource_probe #(
-        .instance_id ("PRT3"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_prt3 (.probe(derail_pmmu_phys), .source(), .source_clk(clk), .source_ena(1'b1));  // REPURPOSED: PHYSICAL at PMMU mistranslation
+		// The TRIGGER (KNOWN ISSUES 20, 2026-10-14): armed from PBTT's source
+		// {arm, PC[31:0]}, the first bus-error exception taken at that PC
+		// snapshots D1, A1, A3, A5, A6 as they stand at the exception and
+		// holds the machine in reset (trg_hold), so memory - the faulting
+		// process's tables, stack and data - stays as it was for the peek
+		// scripts.  Disarming releases the hold (the machine restarts).
+		// PBTT's probe: {fired, 7'b0, the fault address the PMMU latched
+		// [31:0], the snapshot [159:0]}.
+		wire [32:0] tt_src;
+		reg         tt_fired = 0;
+		reg [159:0] tt_regs = 0;
+		reg  [31:0] tt_faddr = 0;
+		always @(posedge clk) begin
+			if (!tt_src[32]) tt_fired <= 1'b0;
+			else if (!tt_fired && exc_take && exc_vec == 8'd2 && exc_pc == tt_src[31:0]) begin
+				tt_fired <= 1'b1;
+				tt_regs  <= trg_regs;
+				tt_faddr <= berr_state[31:0];
+			end
+		end
+		assign trg_hold = tt_src[32] && tt_fired;
+		altsource_probe #(
+			.instance_id ("PBTT"), .probe_width (200), .source_width (33),
+			.sld_auto_instance_index ("YES")
+		) cp_pbtt (.probe({tt_fired, 7'b0, tt_faddr, tt_regs}), .source(tt_src), .source_clk(clk), .source_ena(1'b1));
+		// THE CACHE EXPERIMENT (2026-10-14): PCOF's source turns the 68030's
+		// caches off from the host - bit 1 the instruction cache, bit 0 the
+		// data cache (EI/ED masked in tg68k.v) - for whole boots, nothing else
+		// changed; its probe reads the bits back
+		wire [1:0] cof_src;
+		assign coff = cof_src;
+		altsource_probe #(
+			.instance_id ("PCOF"), .probe_width (2), .source_width (2),
+			.sld_auto_instance_index ("YES")
+		) cp_pcof (.probe(cof_src), .source(cof_src), .source_clk(clk), .source_ena(1'b1));
+	end else begin : g_no_trigger
+		assign trg_hold = 1'b0;
+		assign coff = 2'b00;
+	end endgenerate
 
-    // ---- PDRD: live atomic {I/O-read addr field, data} ---------------------
-    // Same end-of-cycle commit for DATA-space reads in the $F00000 I/O region.
-    // Answers "what is the wait loop polling and what does it see" directly.
-    // addr field = cpuAddr[19:4]; full offset within $F00000 = field<<4:
-    //   0x0xxx=VIA1  0x4xxx=SCC  0x6xxx=SCSI DACK  0x1000x=SCSI reg(x)
-    //   0x12xxx=SCSI DACK  0x14xxx=ASC  0x16xxx=IWM  0x24xxx=Ariel
-    //   0x26xxx=PseudoVIA (scripts/loop_disasm.py decodes this).
-    wire io_rd_cycle = cpuAS_n_d && !cpuAS_n && cpuRW &&
-                       (cpuFC == 3'b001 || cpuFC == 3'b101) &&
-                       (cpuAddr[23:21] == 3'b111);
-    reg        drd_wait;
-    reg [15:0] drd_addr;
-    reg [31:0] pdrd_pair;
-    always @(posedge clk) begin
-        if (io_rd_cycle) begin
-            drd_wait <= 1'b1;
-            drd_addr <= cpuAddr[19:4];
-        end else if (drd_wait && !cpuAS_n_d && cpuAS_n) begin
-            pdrd_pair <= {drd_addr, cpu_din};
-            drd_wait  <= 1'b0;
-        end
-    end
-    reg [31:0] pdrd_r;
-    always @(posedge clk) pdrd_r <= pdrd_pair;
+	// RTRACE (KNOWN ISSUES 20, 2026-10-15): dbg_rtrace.v's ring of format $A
+	// replays and the writes after them, at three levels.  PRTD's source
+	// {arm, wrap, mask[31:0], match[31:0], row[8:0]} sets the filter and
+	// picks the record its probe shows; PRTC is the status.  Read by
+	// scripts/read_rtrace.tcl.
+	generate if (RTRACE) begin : g_rtrace
+		wire  [74:0] rt_src;
+		wire [127:0] rt_q;
+		wire  [63:0] rt_stat;
+		dbg_rtrace rt (
+			.clk(clk), .rpr(rpl_frame), .rpk(rpl_kwrite), .sdw(rpl_sdram),
+			.arm(rt_src[74]), .wrap(rt_src[73]), .mask(rt_src[72:41]), .match(rt_src[40:9]), .raddr(rt_src[8:0]),
+			.rdata(rt_q), .status(rt_stat));
+		altsource_probe #(
+			.instance_id ("PRTD"), .probe_width (128), .source_width (75),
+			.sld_auto_instance_index ("YES")
+		) cp_prtd (.probe(rt_q), .source(rt_src), .source_clk(clk), .source_ena(1'b1));
+		altsource_probe #(
+			.instance_id ("PRTC"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_prtc (.probe(rt_stat), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PDRD"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pdrd (.probe({walk_saw_b, 15'd0, walk_din_or}), .source(), .source_clk(clk), .source_ena(1'b1));  // BUILD#11 PDRD: [31]=din==000B seen during walk read | [15:0]=OR of din over walk read
+	// JTRACE (KNOWN ISSUES 22, 2026-10-16): dbg_jtrace.v's ring of every beat
+	// the kernel takes, frozen after a user fetch below a limit.  PJTD's source
+	// {disarm, allbeats, limit ^ $A0 [31:0], row[10:0]}: at its power-up value
+	// 0 the ring is armed, filtered, with the limit $A0, so a plain boot is
+	// traced; PJTC is the status.  Read by scripts/read_jtrace.tcl.
+	generate if (JTRACE) begin : g_jtrace
+		wire  [44:0] jt_src;
+		wire [191:0] jt_q;
+		wire  [63:0] jt_stat;
+		dbg_jtrace jt (
+			.clk(clk), .beat(jt_tap[160]), .tap(jt_tap[159:0]), .ev(jt_etap[160]), .etap(jt_etap[159:0]),
+			.arm(!jt_src[44]), .allbeats(jt_src[43]), .limit(jt_src[42:11] ^ 32'hA0), .raddr(jt_src[10:0]),
+			.rdata(jt_q), .status(jt_stat));
+		altsource_probe #(
+			.instance_id ("PJTD"), .probe_width (192), .source_width (45),
+			.sld_auto_instance_index ("YES")
+		) cp_pjtd (.probe(jt_q), .source(jt_src), .source_clk(clk), .source_ena(1'b1));
+		altsource_probe #(
+			.instance_id ("PJTC"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pjtc (.probe(jt_stat), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PSCS: last SCSI register read + value (the poll target) ----------
-    // {sdwr_seen[1:0], sdrd_seen[1:0], img_seen[1:0], 3'b0, last_reg[6:0],
-    //  last_value[15:0]}  — last_reg = cpuAddr[6:0]; SCSI regs decode on
-    // A6-A4, so reg# = last_reg[6:4].
-    reg [15:0] scsi_last_rd;
-    reg [6:0]  scsi_last_reg;
-    reg [1:0]  img_seen, sdrd_seen, sdwr_seen;
-    always @(posedge clk) begin
-        if (selectSCSI && cpuRW && !cpuAS_n) begin
-            scsi_last_rd  <= cpu_din;
-            scsi_last_reg <= cpuAddr[6:0];
-        end
-        img_seen  <= img_seen  | img_mounted;
-        sdrd_seen <= sdrd_seen | sd_rd;
-        sdwr_seen <= sdwr_seen | sd_wr;
-    end
-    reg [31:0] pscs_r;
-    always @(posedge clk)
-        pscs_r <= {sdwr_seen, sdrd_seen, img_seen, 3'b0, scsi_last_reg, scsi_last_rd};
+	// the floppy (the header's PFLP)
+	reg [63:0] pflp_r = 0;
+	always @(posedge clk) pflp_r <= flp_state;
 
-    altsource_probe #(
-        .instance_id ("PSCS"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pscs (.probe(c0), .source(), .source_clk(clk), .source_ena(1'b1));  // PSCS: newest write to $0FF720 {cpuAddr16,data} = CLOBBER
+	generate if (!LEAN) begin : g_pflp
+		altsource_probe #(
+			.instance_id ("PFLP"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pflp (.probe(pflp_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PSC2: selection transaction visibility ---------------------------
-    // scsi_dbg layout (ncr5380.sv): [15]=out_en [14]=SEL [13]=BSY
-    // [12:11]=target_bsy [10:9]=target_MOUNTED [8]=ICR.A_DATA
-    // [7:0]=scsi_bus_data (the ID bits driven during selection).
-    // PSC2 = {at_sel_data[7:0], dbg_at_sel[15:8], dbg_scsi_live[15:0]}:
-    //   [31:24] data byte on the bus at the LAST SEL assertion — the ID
-    //           bits the targets actually saw (din[ID] match evidence)
-    //   [23:16] upper byte of scsi_dbg latched at the last SEL assertion
-    //           (out_en/BSY/target_bsy/MOUNTED at the selection moment)
-    //   [15:0]  live scsi_dbg
-    // Directly answers "is the target mounted and does it see its ID" for
-    // the deaf-disk-after-reset state.
-    reg [7:0] at_sel_data = 8'h00;
-    reg [7:0] dbg_at_sel  = 8'h00;
-    always @(posedge clk)
-        if (scsi_dbg[14]) begin       // SEL asserted
-            at_sel_data <= scsi_dbg[7:0];
-            dbg_at_sel  <= scsi_dbg[15:8];
-        end
-    reg [31:0] psc2_r;
-    always @(posedge clk) psc2_r <= {at_sel_data, dbg_at_sel, scsi_dbg};
+	// SCSI (the header's PSCS)
+	reg [31:0] pscs_r = 0;
+	always @(posedge clk) pscs_r <= scsi_state;
 
-    altsource_probe #(
-        .instance_id ("PSC2"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_psc2 (.probe(c0_cpa), .source(), .source_clk(clk), .source_ena(1'b1));  // PSC2: full cpuAddr of newest write to $0FF720 = CLOBBER SOURCE
+	generate if (!LEAN) begin : g_pscs
+		altsource_probe #(
+			.instance_id ("PSCS"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pscs (.probe(pscs_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PSC3: target phases + max-phase + io/sd handshake ----------------
-    // LBMacTwo layout with the spare top nibble carrying the bus-reset count:
-    //   [31:28]=rst_count[3:0] [23:21]=ph1 [20:18]=ph0 [17:16]=sd_ack_seen
-    //   [15:14]=io_ack_seen [12:10]=max_ph1 [8:6]=max_ph0 [5:0]=live io_rd/wr/ack
-    // phases: 0 IDLE,1 CMD_IN,2 DATA_OUT(rd),3 DATA_IN(wr),4 STATUS,5 MSG
-    wire [2:0] ph0 = scsi_dbg2[10:8];
-    wire [2:0] ph1 = scsi_dbg2[13:11];
-    reg [2:0] max_ph0, max_ph1;
-    reg [1:0] io_ack_seen, sd_ack_seen;
-    always @(posedge clk) begin
-        if (ph0 > max_ph0) max_ph0 <= ph0;
-        if (ph1 > max_ph1) max_ph1 <= ph1;
-        io_ack_seen <= io_ack_seen | scsi_dbg2[1:0];
-        sd_ack_seen <= sd_ack_seen | sd_ack;
-    end
-    reg [31:0] psc3_r;
-    always @(posedge clk)
-        psc3_r <= {scsi_dbg4[11:8], 4'd0, ph1, ph0, sd_ack_seen, io_ack_seen,
-                   1'b0, max_ph1, 1'b0, max_ph0, scsi_dbg2[5:0]};
+	// the SCSI disk's time (the header's PSCT): one probe, so one read is
+	// one moment's counters
+	generate if (PERF_PROBES) begin : g_psct
+	reg [463:0] psct_r = 0;
+	always @(posedge clk) psct_r <= scsi_meter;
 
-    altsource_probe #(
-        .instance_id ("PSC3"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_psc3 (.probe(wda_l), .source(), .source_clk(clk), .source_ena(1'b1));  // BUILD#9 PSC3: walker's last descriptor ADDR (cpu_pmmu_wda) — expect $9FEE40
+	altsource_probe #(
+		.instance_id ("PSCT"), .probe_width (464), .source_width (1),
+		.sld_auto_instance_index ("YES")
+	) cp_psct (.probe(psct_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PSCW / PSNC / PSWL: live SCSI engine snapshots (layouts in
-    // ---- ncr5380.sv port comments; identical to lbmactwo) -----------------
-    reg [31:0] pscw_r, psnc_r, pswl_r;
-    always @(posedge clk) begin
-        pscw_r <= scsi_dbg_wr;
-        psnc_r <= scsi_dbg_ncr;
-        pswl_r <= scsi_dbg_ncr2;
-    end
+	// the ASC (the header's PASC)
+	reg [31:0] pasc_r = 0;
+	always @(posedge clk) pasc_r <= asc_state;
 
-    altsource_probe #(
-        .instance_id ("PSCW"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pscw (.probe(c1_cpa), .source(), .source_clk(clk), .source_ena(1'b1));  // PSCW: full cpuAddr of prev write
+	generate if (!LEAN) begin : g_pasc
+		altsource_probe #(
+			.instance_id ("PASC"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pasc (.probe(pasc_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PSNC"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_psnc (.probe({walk_seen, walk_sRAM, walk_sROM, walk_sVRAM, walk_sUnm, walk_busctl, walk_ramoe, walk_mbhi, 1'b0, walk_memaddr}), .source(), .source_clk(clk), .source_ena(1'b1));  // BUILD#10 PSNC: walk-read decode of $9FEE40 [31]=seen [30]=selRAM [29]=selROM [28]=selVRAM [27]=selUnmap [26]=busCtl [25]=ramOE_asserted [24]=mb_hi | [22:0]=memoryAddr
+	// the SCC (the header's PSCC)
+	reg [31:0] pscc_r = 0;
+	always @(posedge clk) pscc_r <= scc_state;
 
-    altsource_probe #(
-        .instance_id ("PSWL"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pswl (.probe(wdd_l), .source(), .source_clk(clk), .source_ena(1'b1));  // BUILD#9 PSWL: walker's last descriptor DATA (cpu_pmmu_wdd) — the value the walker actually got
+	generate if (!LEAN) begin : g_pscc
+		altsource_probe #(
+			.instance_id ("PSCC"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pscc (.probe(pscc_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    // ---- PSC6: {bus-reset count + completion flags, last opcodes} ---------
-    //   [31:24]=rst_count [23:20]=t1 hs2 [19:16]=t0 hs2
-    //   [15:8]=t1 last opcode [7:0]=t0 last opcode
-    reg [31:0] psc6_r;
-    always @(posedge clk) psc6_r <= {scsi_dbg4, scsi_dbg5};
+	// the Math figure (the header's PFPU): the CPU's cycles to the 68882
+	// (CPU space, A19-A13 = 0010 001, the CIRs at A4-A0), the 68882's busy
+	// time, the SANE packages' traps, and the instruction fetches that went
+	// to the bus beside the I-cache's hits (PCCH's 24-bit count, accumulated)
+	generate if (PERF_PROBES) begin : g_pfpu_pprf
+	reg         pf_as_q = 1'b1;
+	wire        pf_fpu  = !cpu_as_n && (cpu_fc == 3'd7) && (cpu_addr[19:13] == 7'b0010_001);
+	wire        pf_as_f = !cpu_as_n && pf_as_q;                     // AS* asserted this clock
+	reg  [39:0] pf_clk = 0, pf_fclk = 0, pf_busy = 0, pf_apu = 0, pf_fetch = 0, pf_ihit = 0;
+	reg  [31:0] pf_cir = 0, pf_cmd = 0, pf_aline = 0;
+	reg  [23:0] pf_cond = 0, pf_fp68k = 0, pf_elems = 0, pf_ihit_q = 0;
+	always @(posedge clk) begin
+		pf_as_q <= cpu_as_n;
+		pf_clk  <= pf_clk + 1'd1;
+		if (pf_fpu) pf_fclk <= pf_fclk + 1'd1;
+		if (pf_as_f) begin
+			if (pf_fpu) begin
+				pf_cir <= pf_cir + 1'd1;
+				if (!cpu_rw_n && cpu_addr[4:0] == 5'h0A) pf_cmd  <= pf_cmd + 1'd1;
+				if (!cpu_rw_n && cpu_addr[4:0] == 5'h0E) pf_cond <= pf_cond + 1'd1;
+			end
+			if (cpu_fc == 3'd2 || cpu_fc == 3'd6) pf_fetch <= pf_fetch + 1'd1;
+		end
+		if (fpu_state[1]) pf_busy <= pf_busy + 1'd1;
+		if (fpu_state[0]) pf_apu  <= pf_apu + 1'd1;
+		if (exc_take && exc_vec == 8'd10) begin
+			pf_aline <= pf_aline + 1'd1;
+			if (exc_opc[15:11] == 5'b10101 && exc_opc[9:0] == 10'h1EB) pf_fp68k <= pf_fp68k + 1'd1;
+			if (exc_opc[15:11] == 5'b10101 && exc_opc[9:0] == 10'h1EC) pf_elems <= pf_elems + 1'd1;
+		end
+		pf_ihit_q <= cache_state[47:24];
+		pf_ihit   <= pf_ihit + {16'd0, cache_state[47:24] - pf_ihit_q};
+	end
+	reg [407:0] pfpu_r = 0;
+	always @(posedge clk) pfpu_r <= {pf_clk, pf_fclk, pf_cir, pf_cmd, pf_cond, pf_busy, pf_apu,
+	                                 pf_fp68k, pf_elems, pf_aline, pf_fetch, pf_ihit};
 
-    altsource_probe #(
-        .instance_id ("PSC6"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_psc6 (.probe({16'd0, cw_cnt}), .source(), .source_clk(clk), .source_ena(1'b1));
+	altsource_probe #(
+		.instance_id ("PFPU"), .probe_width (408), .source_width (1),
+		.sld_auto_instance_index ("YES")
+	) cp_pfpu (.probe(pfpu_r), .source(), .source_clk(clk), .source_ena(1'b1));
 
-    // (PASC/PAUD audio probes removed — re-add from git history if the sound
-    // path needs JTAG visibility again.)
+	// the pace's time profile (the header's PPRF). A release comes at most
+	// every other clk (on phi1): the row is read on the release's edge and
+	// written back, the event added, on the next - so the following
+	// release's read sees it.
+	wire  [9:0] pr_src;
+	reg   [2:0] pr_en_s = 0;                    // enable, synchronised
+	reg   [2:0] pr_clr_s = 0;                   // the clear toggle, synchronised (and its last value)
+	reg   [7:0] pr_sel = 0, pr_sel_q = 0;       // the row to read, and the row pr_q holds
+	reg         pr_clearing = 0;
+	reg   [7:0] pr_clr_a = 0;
+	reg  [39:0] pr_clk = 0;                     // clocks counted while enabled
+	reg [143:0] pr_ram [0:255];
+	reg [143:0] pr_q;
+	reg         pr_v = 0;                       // a release's row in pr_q: add it back
+	reg   [7:0] pr_row = 0;
+	reg   [8:0] pr_cnt = 0;
+	reg   [9:0] pr_bud = 0;
+	reg   [7:0] pr_fc = 0;
+	wire        pr_en  = pr_en_s[1] && !pr_clearing;
+	wire        pr_ev  = pace_ev[35] && pr_en;
+	wire  [7:0] pr_ra  = pr_en ? pace_ev[34:27] : pr_sel;
+	wire [143:0] pr_sum = {pr_q[143:112] + 32'd1,
+	                       pr_q[111:72] + {31'd0, pr_cnt},
+	                       pr_q[71:32]  + {30'd0, pr_bud},
+	                       pr_q[31:0]   + {24'd0, pr_fc}};
+	always @(posedge clk) pr_q <= pr_ram[pr_ra];
+	always @(posedge clk) begin
+		if (pr_clearing) pr_ram[pr_clr_a] <= 144'd0;
+		else if (pr_v)   pr_ram[pr_row] <= pr_sum;
+	end
+	always @(posedge clk) begin
+		pr_en_s  <= {pr_en_s[1:0], pr_src[9]};
+		pr_clr_s <= {pr_clr_s[1:0], pr_src[8]};
+		pr_sel   <= pr_src[7:0];
+		pr_sel_q <= pr_sel;
+		pr_v     <= pr_ev;
+		if (pr_ev) begin
+			pr_row <= pace_ev[34:27]; pr_cnt <= pace_ev[26:18]; pr_bud <= pace_ev[17:8]; pr_fc <= pace_ev[7:0];
+		end
+		if (pr_en) pr_clk <= pr_clk + 1'd1;
+		if (pr_clr_s[2] != pr_clr_s[1]) begin pr_clearing <= 1'b1; pr_clr_a <= 8'd0; pr_clk <= 40'd0; end
+		else if (pr_clearing) begin
+			pr_clr_a <= pr_clr_a + 1'd1;
+			if (pr_clr_a == 8'hFF) pr_clearing <= 1'b0;
+		end
+	end
+	reg [193:0] pprf_r = 0;
+	always @(posedge clk) pprf_r <= {pr_sel_q, pr_q, pr_clk, pr_en_s[1], pr_clearing};
 
-    // ---- PVID: video liveness — {vbl_cnt, clut_wr_cnt, vram_wr_cnt, config}
-    //   [31:24] vblank count (wrap8)      — frozen = video timing dead
-    //   [23:16] Ariel CLUT write count    — is the OS loading the palette?
-    //   [15:8]  CPU VRAM write count      — is the Mac drawing?
-    //   [7:0]   pseudo-VIA video config   — programmed mode (depth etc.)
-    reg vbl_d;
-    reg [7:0] vbl_cnt, clut_wr_cnt, vram_wr_cnt;
-    always @(posedge clk) begin
-        vbl_d <= v8_vblank;
-        if (v8_vblank && !vbl_d) vbl_cnt <= vbl_cnt + 8'd1;
-        if (cpuAS_n_d && !cpuAS_n && selectAriel && !cpuRW)
-            clut_wr_cnt <= clut_wr_cnt + 8'd1;
-        if (cpuAS_n_d && !cpuAS_n && selectVRAM && !cpuRW)
-            vram_wr_cnt <= vram_wr_cnt + 8'd1;
-    end
-    reg [31:0] pvid_r;
-    always @(posedge clk) pvid_r <= {vbl_cnt, clut_wr_cnt, vram_wr_cnt, pvia_video_config};
+	altsource_probe #(
+		.instance_id ("PPRF"), .probe_width (194), .source_width (10),
+		.sld_auto_instance_index ("YES")
+	) cp_pprf (.probe(pprf_r), .source(pr_src), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
 
-    altsource_probe #(
-        .instance_id ("PVID"), .probe_width (32), .source_width(1),
-        .sld_auto_instance_index ("YES")
-    ) cp_pvid (.probe(rd_cpa), .source(), .source_clk(clk), .source_ena(1'b1));
+	// the caches (the header's PCCH)
+	reg [63:0] pcch_r = 0;
+	always @(posedge clk) pcch_r <= cache_state;
+
+	generate if (!LEAN) begin : g_pcch
+		altsource_probe #(
+			.instance_id ("PCCH"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pcch (.probe(pcch_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	// the internal drive's writing (the header's PFWR)
+	reg [63:0] pfwr_r = 0;
+	always @(posedge clk) pfwr_r <= fwr_state;
+
+	generate if (!LEAN) begin : g_pfwr
+		altsource_probe #(
+			.instance_id ("PFWR"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pfwr (.probe(pfwr_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	// the external drive (the header's PFL2)
+	reg [63:0] pfl2_r = 0;
+	always @(posedge clk) pfl2_r <= flp2_state;
+
+	generate if (!LEAN) begin : g_pfl2
+		altsource_probe #(
+			.instance_id ("PFL2"), .probe_width (64), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pfl2 (.probe(pfl2_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	generate if (!LEAN) begin : g_pact
+		altsource_probe #(
+			.instance_id ("PACT"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pact (.probe(pact_r), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	generate if (!LEAN) begin : g_pvia
+		altsource_probe #(
+			.instance_id ("PVIA"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pvia (.probe(via_state), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	generate if (!LEAN) begin : g_pirq
+		altsource_probe #(
+			.instance_id ("PIRQ"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pirq (.probe({irq2_cnt, irq1_cnt}), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	// since plan 3.8 item 18: the read-capture training's counts, and what
+	// the machine last read from memory
+	generate if (!LEAN) begin : g_pcap
+		altsource_probe #(
+			.instance_id ("PCAP"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pcap (.probe(cap_detail), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	generate if (!LEAN) begin : g_pmem
+		altsource_probe #(
+			.instance_id ("PMEM"), .probe_width (32), .source_width (1),
+			.sld_auto_instance_index ("YES")
+		) cp_pmem (.probe(mem_last), .source(), .source_clk(clk), .source_ena(1'b1));
+	end endgenerate
+
+	// the JTAG memory peek and poke (MacSE30.sv, plan 3.8 items 18 and
+	// 19): the host writes the sources, the top runs the operation, PPEK
+	// returns the count and the data together
+	altsource_probe #(
+		.instance_id ("PPEK"), .probe_width (40), .source_width (32),
+		.sld_auto_instance_index ("YES")
+	) cp_ppek (.probe(peek_data), .source(peek_src), .source_clk(clk), .source_ena(1'b1));
+
+	altsource_probe #(
+		.instance_id ("PPOK"), .probe_width (1), .source_width (64),
+		.sld_auto_instance_index ("YES")
+	) cp_ppok (.probe(1'b0), .source(poke_src), .source_clk(clk), .source_ena(1'b1));
+
+	generate if (!LEAN) begin : g_praw
+		altsource_probe #(
+			.instance_id ("PRAW"), .probe_width (1), .source_width (64),
+			.sld_auto_instance_index ("YES")
+		) cp_praw (.probe(1'b0), .source(raw_src), .source_clk(clk), .source_ena(1'b1));
+	end else begin : g_praw_off
+		assign raw_src = 64'd0;
+	end endgenerate
+
+	altsource_probe #(
+		.instance_id ("PPKS"), .probe_width (16), .source_width (1),
+		.sld_auto_instance_index ("YES")
+	) cp_ppks (.probe(peek_stat), .source(), .source_clk(clk), .source_ena(1'b1));
 
 endmodule

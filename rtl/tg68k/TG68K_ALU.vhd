@@ -68,7 +68,7 @@ generic(
 		bf_width					: in std_logic_vector(5 downto 0);
 		bf_ffo_offset			: in std_logic_vector(31 downto 0);
 		bf_loffset				: in std_logic_vector(4 downto 0);
-		beat_step				: in std_logic_vector(2 downto 0) := "010";	-- the address step to the operand's next beat
+		beat_step				: in std_logic_vector(2 downto 0) := "010";	-- the address step to the operand's next beat (SE30_PLAN.md 1.15)
 
 		-- BUG #397: Restore CCR on RTE format error
 		restore_ccr				: in std_logic := '0';
@@ -688,6 +688,7 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 					END IF;
 			ELSIF long_start='1' THEN
 				-- the step to the operand's next beat: the bytes this one moved
+				-- (SE30_PLAN.md 1.15 item 4; a constant 2 before)
 				addsub_b <= "00000000000000000000000000000" & beat_step;
 			ELSE
 				addsub_b <= "00000000000000000000000000000010";
@@ -699,8 +700,17 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 			opaddsub <= exec(addsub);
 		END IF;
 
-		-- MOVEM's step to the next register, on a register's last beat: up, the bytes that beat moved;
-		-- predecrement, back over them and over one more operand (the 32-bit port moves a long in one beat)
+		-- MOVEM's step to the next register, on a register's last beat
+		-- (long_start='0' here means "the operand's last beat", memmaskmux(3)):
+		-- up, the bytes that beat moved; predecrement, back over them and
+		-- over one more operand, 2 x size - those bytes. The constants above
+		-- (+2 up, -6 for a long down) are this rule for the 16-bit shape,
+		-- whose last beat of a long is always two bytes at A+2; on the
+		-- 32-bit port a long moves in one beat at A, and +2 put the next
+		-- register at A+2 - the ROM's RAM data-bus test (MOVEM.L D0-D1,(A0))
+		-- failed on the board with it (SE30_PLAN.md 3.8 item 23). Odd
+		-- addresses need nothing more: every beat steps by what it moved.
+		-- CHK2/CMP2's bound pair (check_aligned) takes the same rule, up.
 		if exec(movem_action)='1' then
 		  if long_start = '0' then
 			if movem_presub = '0' then
@@ -711,7 +721,12 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 			  addsub_b <= "00000000000000000000000000000100" - ("00000000000000000000000000000" & beat_step);
 			end if;
 		  end if;
-		-- CHK2/CMP2: from the lower bound's last beat to the upper bound, the bytes that beat moved
+		-- CHK2/CMP2: from the lower bound's last beat to the upper bound, the
+		-- bytes that beat moved. The default +2 is the 16-bit shape's; on the
+		-- 32-bit port a misaligned bound's last beat moves 1 to 3 bytes, and
+		-- +2 read the upper bound from the wrong address (the integer corpus,
+		-- SE30_PLAN.md 1.18.6: CHK2.W/.L with bounds at an address = 3 mod 4).
+		-- No predecrement form exists (control addressing only).
 		elsif check_aligned='1' then
 		  if long_start = '0' then
 			addsub_b <= "00000000000000000000000000000" & beat_step;
