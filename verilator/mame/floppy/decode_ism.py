@@ -9,7 +9,7 @@ Register addressing (n = (addr>>9)&0xF = cpuAddrRegHi):
   ISM register:    reg = n & 7                   (8 registers; bit3/0x1000 ignored)
                    ^^ NOTE our rtl/swim.v uses n>>1 (cpuAddrRegHi[3:1]) -> BUG.
 
-ISM regs (swim1.cpp / docs/swim_ism_read_reference.md):
+ISM regs (swim1.cpp):
   0 Data(pop) 1 Mark(pop) 2 Error(rd)/CRC(wr) 3 Param 4 Phases 5 Setup
   6 Mode(rd)/ModeClear(wr) 7 Handshake(rd)/ModeSet(wr)
 ISM Mode bits: 7 motor,6 ISM,5 HDSEL(head sel),4 write,3 ACTION,2:1 drvsel,0 fifoclr

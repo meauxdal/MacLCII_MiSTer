@@ -387,8 +387,8 @@ module emu
 	wire        tg68_longword;   // 32-bit access flag — drives SCSI pseudo-DMA byte packing
 	wire [1:0]  tg68_busstate;
 
-	// BERR: autovector path only for now. Unmapped-BERR disabled — see
-	// docs/plan_040526.md: enabling it regresses boot because the CPU
+	// BERR: autovector path only for now. Unmapped-BERR disabled: enabling
+	// it regresses boot because the CPU
 	// emits high-bit addresses ($50xxxxxx etc.) early in ROM execution.
 	// Bus-error CPU-space (FC=7) accesses that are NOT interrupt acknowledges:
 	// the boot ROM's hardware-presence probes (`moves` to CPU space) which a real

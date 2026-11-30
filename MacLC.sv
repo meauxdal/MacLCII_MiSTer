@@ -644,8 +644,7 @@ module emu
 	//   $50 (32-bit I/O alias, served via 24-bit truncation), $40-$4F (ROM),
 	//   $20-$E0 (24-bit Memory Manager flag bytes on handles — must keep
 	//   aliasing to RAM exactly as a V8 ignoring A31-A24 would), and $FF.
-	// docs/plan_040526.md step 2 tried a BLANKET high-bit BERR and regressed
-	// boot — this is the targeted version.
+	// A blanket high-bit BERR regressed boot; this is the targeted version.
 	wire        slot_space = (cpuAddrFullHi >= 8'hF1) && (cpuAddrFullHi <= 8'hFE);
 	// SCSI pseudo-DMA ($F06000/$F12000) must use ASYNC DTACK gated by the NCR5380's
 	// DREQ — NOT the 6800-style VPA path the rest of the $F0xxxx I/O region uses.
@@ -690,8 +689,7 @@ module emu
 	// bridge, far below the 250 ms sdma_berr). With the deeper read prefetch
 	// (rtl/scsi.v RING_LOG) this should rarely fire; when it does it captures
 	// whether a residual stall is H1 (phase=DATA_OUT, io_rd=1, io_ack=0,
-	// io_busy=1), H2 (pmatch=0 / phase!=DATA_OUT) or H3 (dma_en=0) — see
-	// docs/findings_scsi_dma_stall_offline_2026-06-14.md. Sticky until reset;
+	// io_busy=1), H2 (pmatch=0 / phase!=DATA_OUT) or H3 (dma_en=0). Sticky until reset;
 	// reuses sdma_stall_ctr. Read via scripts/read_probes.sh (PSDS block).
 	localparam SDMA_SNAP_THRESH = 23'd520000;   // ~16 ms @ 32.5 MHz (tunable)
 	reg        sdma_snapped    = 1'b0;
@@ -774,8 +772,8 @@ module emu
 	wire        tg68_reset_n;
 	wire        tg68_longword;   // 32-bit access flag — drives SCSI pseudo-DMA byte packing
 
-	// BERR: autovector path only for now. Unmapped-BERR disabled — see
-	// docs/plan_040526.md: enabling it regresses boot because the CPU
+	// BERR: autovector path only for now. Unmapped-BERR disabled: enabling
+	// it regresses boot because the CPU
 	// emits high-bit addresses ($50xxxxxx etc.) early in ROM execution.
 	// Diagnostic $display below stays enabled so we can study the pattern.
 	// Bus-error CPU-space (FC=7) accesses that are NOT interrupt acknowledges:

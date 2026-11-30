@@ -153,9 +153,6 @@ make
 ./obj_dir/Vemu --help
 ```
 
-See [CLAUDE.md](CLAUDE.md) and the `docs/` directory for architecture notes and the
-development workflow.
-
 ## Credits
 
 - **MacPlus MiSTer** core by Sorgelig

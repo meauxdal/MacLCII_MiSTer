@@ -260,8 +260,7 @@ puts [format "PSNC dma engine : dreq=%d req=%d ack=%d dma_en=%d dma_ack=%d ack_b
 # ---- PSDS/PSD2/PSD3: active pseudo-DMA stall snapshot -------------------------
 # Sticky latch of the live SCSI state the first time a DACK access is DREQ-starved
 # past ~16 ms. Discriminates a residual stall: H1 (phase=DATA_OUT io_rd=1 io_ack=0
-# io_busy=1), H2 (pmatch=0 / phase!=DATA_OUT), H3 (dma_en=0). See
-# docs/findings_scsi_dma_stall_offline_2026-06-14.md.
+# io_busy=1), H2 (pmatch=0 / phase!=DATA_OUT), H3 (dma_en=0).
 if {[info exists idx(PSDS)]} {
     set s [rd PSDS]
     if {[expr {($s>>16)&1}]} {

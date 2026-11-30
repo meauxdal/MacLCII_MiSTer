@@ -119,7 +119,7 @@ module floppy
 	//   reg 0x5 (our [10] SUPERDR)   = 1      (the drive IS a SuperDrive)
 	// Previously [9]=0 and [11]=mfm_disk, giving signature 0000(800K)/1010(1.44M) =
 	// "GCR drive" -> the OS never saw a SuperDrive, never tried MFM. FIXED below.
-	// See docs/findings_mame_floppy_driveid_2026-06-13.md (MAME 0.264 ground truth).
+	// MAME 0.264 is the ground truth.
 	// HW-VALIDATE: is_2m/DRVIN polarity; whether MFMModeOn must track $9/$D strobes.
 	wire [15:0] driveRegsAsRead = {
 		mfm_hd,   // DRVIN ($F) = HD/is_2m sense

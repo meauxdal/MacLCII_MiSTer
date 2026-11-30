@@ -74,8 +74,8 @@ parameter [2:0] ID = 0;
 // The read path keeps this many blocks fetched AHEAD of the Mac so the per-block
 // HPS fetch latency is hidden and heavy reads (e.g. Control Panels) stream
 // instead of stalling at every 512-byte boundary (the #2 pseudo-DMA stall;
-// MAME's nscsi_harddisk reads each sector synchronously so it never stalls —
-// docs/findings_scsi_dma_stall_offline_2026-06-14.md). RING_LOG=1 reproduces the
+// MAME's nscsi_harddisk reads each sector synchronously so it never stalls).
+// RING_LOG=1 reproduces the
 // original two-sector double buffer exactly. WRITES are unchanged: they stay on
 // the original two-slot double buffer (slots 0/1) regardless of RING_LOG.
 parameter  RING_LOG    = 5;             // log2(sectors); 5 => 32-sector / 16KB read ring
@@ -645,8 +645,7 @@ end
 
 // Write-path byte-slip instrumentation (2026-06-10 forensics: a 6-sector
 // WRITE landed on disk with ONE foreign byte inserted at payload offset 1
-// and the rest of the command's data shifted +1, last byte dropped — see
-// docs/scsi_byteslip_2026-06-10.md). Hooks:
+// and the rest of the command's data shifted +1, last byte dropped). Hooks:
 //   * SCSI_WR_OVERRUN: an ACK beat in a write data phase after
 //     data_complete — the host still has bytes after we counted data_len,
 //     i.e. a phantom byte was consumed earlier in the phase.

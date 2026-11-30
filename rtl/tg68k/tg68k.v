@@ -230,8 +230,8 @@ always @(posedge clk) begin
 			// last an ODD number of phi edges) and PMMU walks (clkena suppressed)
 			// can flip that parity; a subsequent cycle then passes s_state 1 on a
 			// phi2 edge, the AS-assert is skipped, and the access runs to s_state 4
-			// with AS deasserted and never gets DTACK (LC II PMMU-enable deadlock,
-			// docs/findings_pmmu_walk_stall_2026-06-15.md). Re-sync every cycle by
+			// with AS deasserted and never gets DTACK (LC II PMMU-enable deadlock).
+			// Re-sync every cycle by
 			// only LEAVING s_state 0 on phi2 (`s_state != 0` here), exactly as a
 			// clkena-gated kernel cycle already does — guaranteeing s_state 1 lands
 			// on phi1 and AS asserts, regardless of any prior parity flip.
@@ -756,7 +756,7 @@ end
 				// the AS-assert is skipped, so the walker read runs to s_state 4
 				// (wait-DTACK) with AS deasserted, never gets a DTACK, and deadlocks
 				// the page-table walk (the second back-to-back descriptor read hung
-				// exactly this way — see docs/findings_pmmu_walk_stall_2026-06-15.md).
+				// exactly this way).
 				if (phi1 && pmmu_walker_req && !pmmu_walker_ack &&
 				    s_state == 3'd0 && tg68_busstate == 2'b01) begin
 					walk_cycle <= 1'b1;

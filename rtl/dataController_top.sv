@@ -205,8 +205,7 @@ module dataController_top(
 	// resets here REGRESSED cold boot to a blinking `?` — the LC ROM issues
 	// RESET at ~T+4s AFTER initializing the SCSI chip at ~T+2.8s and expects
 	// that setup to survive. Do NOT hard-reset the NCR from the RESET
-	// instruction. The 7.x post-enabler-restart ID-6 skip remains open
-	// (docs/findings_pds_phantom_card_2026-06-12.md).
+	// instruction. The 7.x post-enabler-restart ID-6 skip remains open.
 
 	always @(posedge clk32) begin
 		if (!_systemReset) begin

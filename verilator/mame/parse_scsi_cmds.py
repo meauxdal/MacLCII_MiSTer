@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Parse scsi_trace.lua output into a per-command table (t, frame, start-byte,
-dir, CDB) like docs/mame_trace_71boot/cmds_71.txt, plus a reset/restart audit."""
+dir, CDB), plus a reset/restart audit."""
 import re, sys
 
 src = sys.argv[1]

@@ -10,7 +10,7 @@
  separation and the CPU only ever sees DECODED bytes + "mark" flags via the ISM
  FIFO. So we generate exactly that decoded stream. The consumer (swim.v ISM read
  path) pulls one byte per `ready` pulse and pushes {mark, crc0, byte} into the
- FIFO. Grounded in MAME swim1.cpp + docs/swim_ism_read_reference.md; the input
+ FIFO. Grounded in MAME swim1.cpp; the input
  sector layout (logical 512-byte sectors, in order) is confirmed by the DC42
  container (rusty-backup src/rbformats/dc42.rs).
 

@@ -14,7 +14,7 @@
 // dropped, the odd regs alias onto the even reg below them and the boot-chime
 // FIFOMODE-clear / MODE-start / FIFOSTAT-poll handshake never completes.
 //
-// Per docs/plan_040526.md Commit B (Step 3a): the FIFO + sample-output path is
+// The FIFO + sample-output path is
 // gated behind `USE_ASC_AUDIO`. When undefined the original register stub
 // remains so we can fall back instantly during debugging.
 

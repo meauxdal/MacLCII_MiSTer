@@ -200,7 +200,7 @@ module scc
 `ifdef SIMULATION
 	// Control register access tracer — logs every control-register write,
 	// distinguishing WR0 pointer-select writes from targeted register writes.
-	// Used during SCC state-machine debugging; see docs/extradebugging.md.
+	// Used during SCC state-machine debugging.
 	always @(posedge clk) begin
 		if (cen && wreg_a) begin
 			if (scc_state_a == 0)
@@ -891,8 +891,7 @@ module scc
 	wire sync_mode_a = sdlc_mode_a;
 	wire sync_mode_b = sdlc_mode_b;
 
-	// Sync/Hunt latch (RR0 bit 4) — the LocalTalk fix (2026-06-12, MAME
-	// ground truth: docs/findings_welcome_wedge_mame_2026-06-12.md).
+	// Sync/Hunt latch (RR0 bit 4), the LocalTalk fix (MAME ground truth).
 	// WR3 bit 4 = "Enter Hunt"; the LAP Manager's transmit worker gates on
 	// RR0 bit 4 == 1 ("receiver hunting" = the LocalTalk line is idle) before
 	// sending. We model no sync receive data, so once hunting the receiver
@@ -937,7 +936,7 @@ module scc
 	 * clears.
 	 * NOTE: bit 0 (RxAvail) and bit 2 (TxEmpty) keep the post_loopback gate
 	 * — that's the documented intentional "no cable" behavior from
-	 * commit a89c671 (docs/bootproblems.md:138-156).
+	 * commit a89c671.
 	 */
 	assign rr0_a = { 1'b0,           /* Break/Abort — async: always 0 */
 			 sync_mode_a & eom_latch_a, /* Tx Underrun/EOM — SDLC only (async: 0, as pre-fix) */

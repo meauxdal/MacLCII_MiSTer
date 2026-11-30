@@ -1,6 +1,6 @@
 ; berr_count.dbg — count SCSI blind-transfer primitive calls and bus-error
 ; handler entries during a maclc boot (ground truth for the 7.x death at
-; dack=14592 — see docs/findings_pds_phantom_card_2026-06-12.md, PFR rev2).
+; dack=14592).
 ;
 ; Usage (from the repo root, adjust paths per your MAME setup):
 ;   mame maclc -hard1 MacLC_7-1.hda -debug -debugscript verilator/mame/berr_count.dbg

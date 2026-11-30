@@ -257,7 +257,7 @@ module swim
 	// behaviour confirms it: it does WR $F16800(n=4) then RD $F17800(n=12) and the
 	// value reads back, so both alias to ISM reg 4 (Phases) — only n&7 makes 4==12.
 	// (Was cpuAddrRegHi[3:1] = n>>1, which scrambled every ISM register and broke
-	// all ISM-mode floppy access.  See docs/findings_mame_floppy_driveid_2026-06-13.md.)
+	// all ISM-mode floppy access.)
 	wire [2:0] ism_reg_addr = cpuAddrRegHi[2:0];
 
 	// ================================================================

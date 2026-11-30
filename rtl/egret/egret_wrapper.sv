@@ -725,7 +725,7 @@ always @(posedge clk) begin
         // PRAM-clear. Our previous trigger fired on the reset-ASSERT edge (PC3 1->0,
         // pre-clear), so on a fast SD load the firmware's clear then wiped the loaded
         // image and the ROM ran InitUtil every boot (MAME ground truth: it injects
-        // PRAM at the post-clear reset-release; see docs/mame_pram_findings.md). Also
+        // PRAM at the post-clear reset-release). Also
         // require pram_ready (the SD image is in pram[], or no image/timeout). The
         // 68020 is held in reset until pram_loaded (see reset_680x0 above), so it
         // never reads pre-copy PRAM.
