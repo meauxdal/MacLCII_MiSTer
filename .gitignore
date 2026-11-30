@@ -81,3 +81,11 @@ CLAUDE.md
 AGENTS.md
 .claude/
 .codex/
+
+# Agent session notes (handoffs, findings, plans) stay out of the repo
+/docs/
+HANDOFF*.md
+*handoff*.md
+findings_*.md
+resume_*.md
+plan_*.md
