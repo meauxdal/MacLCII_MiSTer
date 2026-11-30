@@ -88,7 +88,7 @@ module tb_v8;
 
   initial begin
     for (i = 0; i < 32'h800000; i = i + 1) sdram[i] = 32'h0;
-    for (i = 0; i < 32'h20000; i = i + 1) sdram[32'h400000 + i] = 32'hA0000000 + i;   // ROM at 16 MB
+    for (i = 0; i < 32'h20000; i = i + 1) sdram[32'h600000 + i] = 32'hA0000000 + i;   // ROM at 24 MB
     repeat (4) @(posedge clk); reset_n = 1;
 
     // the reset vector through the overlay: ROM long 0, a 32-bit port

@@ -33,8 +33,8 @@
 //
 // THE MEMORY PORT: one 32-bit SDRAM access per cycle, longword address
 //   (byte offsets): bank B at 0, the SIMM at 4 MB, VRAM at 12 MB, ROM at
-//   16 MB.  A 16-bit port's word is one half of the long (A1), on both
-//   halves of the write data.
+//   24 MB (the floppy images sit at 16 and 18 MB).  A 16-bit port's word
+//   is one half of the long (A1), on both halves of the write data.
 
 `timescale 1ns/1ps
 
@@ -152,7 +152,7 @@ module v8 (
   wire [24:0] p_board  = {3'b000, b_off};
   wire [24:0] p_simm   = 25'h0400000 + {2'b00, a[22:0]};
   wire [24:0] p_vram   = 25'h0C00000 + {6'b0, a[18:0] - 19'h40000};
-  wire [24:0] p_rom    = 25'h1000000 + {6'b0, a[18:0]};
+  wire [24:0] p_rom    = 25'h1800000 + {6'b0, a[18:0]};
   wire [24:0] phys     = d_rom ? p_rom : d_vram ? p_vram :
                          (in_high || in_board) ? p_board : p_simm;
 
