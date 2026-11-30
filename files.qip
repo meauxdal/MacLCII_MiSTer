@@ -35,6 +35,10 @@ set_global_assignment -name VERILOG_FILE rtl/se30_sdram.v
 set_global_assignment -name VERILOG_FILE rtl/se30_machine.v
 set_global_assignment -name VERILOG_FILE rtl/v8.v
 set_global_assignment -name VERILOG_FILE rtl/lcii_machine.v
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/egret/egret_wrapper.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/egret/m68hc05_core.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/egret/m68hc05_alu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/adb_device.sv
 set_global_assignment -name VERILOG_FILE rtl/build_tag.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/dbg_probes.sv
 set_global_assignment -name VERILOG_FILE rtl/dbg_rtrace.v

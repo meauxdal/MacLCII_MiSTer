@@ -8,7 +8,9 @@
 
 `default_nettype none
 
-module egret_wrapper (
+module egret_wrapper #(
+    parameter [21:0] ONESEC_TICKS = 22'd4062499  // cen ticks per second, minus 1
+) (
     input  wire        clk,
     input  wire        clk8_en,
     input  wire        reset,
@@ -117,7 +119,21 @@ reg  [7:0] pa_out, pb_out;
 reg  [7:0] pc_out;  // 8 bits for port test (only lower 4 bits used for actual I/O)
 
 // Memory
-reg  [7:0] intram[0:367];    // Internal RAM: intram[x] = CPU addr 0x90+x (RAM at 0x90-0x1FF)
+// MLAB (ported 2026-08-08 from MacIIvi 9f5d0d3): as plain registers these two
+// arrays cost ~1.5-2k ALMs (368:1 and 256:1 async byte read muxes + write
+// decode) — the bulk of the wrapper's ~4.3k self-ALMs. MLAB keeps the
+// async-read semantics the HC05's combinational RAM path needs (M10K could
+// not). Inference additionally required the PRAM boot-copy below to become a
+// sequential one-byte-per-cycle engine — a 256-parallel-write burst is not a
+// RAM port. Same recipe as m10k-repack tier 1 (2026-07-18).
+// ★ no_rw_check is LOAD-BEARING (2026-08-08 map audit): plain "MLAB" leaves
+// intram UNINFERRED — Info 276009 "unsupported read-during-write behavior"
+// (the merged priority write block defeats the prover). The waiver is safe:
+// the HC05 never reads and writes the same address in one cycle (one bus op
+// per cen), the CPU is frozen (cen gated) for the whole boot-copy, and the
+// mirror block never reads intram. The MacIIvi parent commit shipped plain
+// "MLAB" and its intram silently stayed fabric — same 276009 in their map.
+(* ramstyle = "MLAB, no_rw_check" *) reg  [7:0] intram[0:367];    // Internal RAM: intram[x] = CPU addr 0x90+x (RAM at 0x90-0x1FF)
 reg  [7:0] ram_dout;
 
 // ROM
@@ -125,7 +141,14 @@ reg  [7:0] rom[0:8191];  // 2^13 to match 13-bit rom_addr width (only 4352 bytes
 reg  [7:0] rom_dout;
 
 // PRAM storage (256 bytes loaded from disk)
-reg  [7:0] pram[0:255];
+// no_rw_check here too: with plain "MLAB", synthesis inferred pram as TWO
+// altsyncram copies (one per async read port) with absorbed/registered
+// reads — legal only via an exotic retime, and AUTO block type risks two
+// M10Ks out of the 91%-full budget. The waiver keeps the literal async-read
+// MLAB form (read-during-write is a non-case: pram_load_wr only fires
+// before pram_ready, the mirror only after pram_loaded, and neither
+// coincides with the copy engine's read).
+(* ramstyle = "MLAB, no_rw_check" *) reg  [7:0] pram[0:255];
 reg        pram_loaded;
 reg        pc_bit3_prev;        // (legacy; PC3 edge no longer gates the boot-copy)
 
@@ -207,16 +230,33 @@ wire [7:0] timer_counter = cycle_total[9:2];  // Divide by 4, take lower 8 bits
 // Register $12 bit 4 enables the timer, bit 6 is cleared by ISR
 //
 // Real hardware: 32.768 kHz crystal / 32768 = 1 Hz
-// Our approximation: count cen ticks (4 MHz). Use shorter period for simulation.
+// Our timebase: cen = clk32/8 = 32.5 MHz/8 = 4.0625 MHz exactly (pll outclk_1).
+// The counter spans 0..PERIOD inclusive, so a fire every PERIOD+1 cen ticks:
+// 4,062,499 + 1 = 4,062,500 cen = 1.000 s. (The old 4,000,000 at an assumed
+// 4 MHz ran the guest wall clock ~1.56% fast.)
 `ifdef SIMULATION
-localparam ONESEC_PERIOD = 22'd8192;    // ~2ms at 4 MHz (fast for simulation)
+localparam ONESEC_PERIOD = 22'd8192;    // ~2ms (fast for simulation)
 `else
-localparam ONESEC_PERIOD = 22'd4000000; // ~1 second at 4 MHz
+localparam ONESEC_PERIOD = ONESEC_TICKS;
 `endif
 
 reg [21:0] onesec_counter;
-reg        onesec_irq_flag;  // Sticky flag, generates interrupt edge
+reg        onesec_irq_flag;  // Sticky flag; held until the ISR's $12 bit-6 ack
 wire       onesec_irq_n = ~onesec_irq_flag;
+
+`ifdef SIMULATION
+// One-second liveness witness: FIRE when the flag sets, ACK when the ISR's
+// BCLR 6,$12 clears it. A FIRE with no following ACK = the ISR is dead (the
+// pre-fix edge-drop deadlock signature). ~500 pairs/sim-second (2ms period).
+reg onesec_flag_d;
+always @(posedge clk) begin
+    onesec_flag_d <= onesec_irq_flag;
+    if (onesec_irq_flag && !onesec_flag_d)
+        $display("EGRET_ONESEC_FIRE @%0t", $time);
+    if (!onesec_irq_flag && onesec_flag_d)
+        $display("EGRET_ONESEC_ACK @%0t", $time);
+end
+`endif
 
 always @(posedge clk) begin
     if (reset) begin
@@ -714,10 +754,26 @@ end
 // Per MAME egret.cpp: write_internal_ram(0x70 + byte, data)
 // intram[x] corresponds to CPU address 0x90 + x (RAM mapped at 0x90-0x1FF)
 // So PRAM goes to intram[0x70-0x16F] = CPU addresses 0x100-0x1FF
-integer pram_idx;
+//
+// ★ SEQUENTIAL boot-copy (ported 2026-08-08 from MacIIvi 9f5d0d3, MLAB
+// conversion): the old for-loop wrote all 256 bytes in ONE clk — 256 parallel
+// write ports, which forced intram[] (and pram[], read 256-wide) to
+// synthesize as registers + giant muxes (~1.5-2k ALMs). Now one byte per clk
+// over 260 cycles (256 PRAM + 4 RTC-seed) ≈ 8 µs at clk32. Atomicity vs the
+// HC05 is preserved by construction: pram_copy_busy gates the HC05 cen (see
+// u_cpu instantiation), so the firmware observes the copy as a single instant
+// exactly like the old one-cycle burst — it cannot read a half-copied PRAM
+// region or land a store mid-copy. The 68020 is separately held in reset
+// until pram_loaded (unchanged).
+reg        pram_copy_busy = 1'b0;
+reg [8:0]  pram_copy_idx;             // 0-255 = PRAM bytes, 256-259 = RTC seed
+wire [7:0] pram_copy_rdata = pram[pram_copy_idx[7:0]];
+// Unix epoch (1970) -> Mac epoch (1904): see the seed comment below.
+wire [31:0] mac_seconds = timestamp[31:0] + 32'd2082844800;
 always @(posedge clk) begin
     if (reset) begin
-        pram_loaded <= 1'b0;
+        pram_loaded    <= 1'b0;
+        pram_copy_busy <= 1'b0;
     end else begin
         // Boot-copy the saved PRAM into the Egret's working RAM as the LAST write
         // before the 68k runs. Gate it on the HC05 firmware having RELEASED the 68k
@@ -725,27 +781,39 @@ always @(posedge clk) begin
         // PRAM-clear. Our previous trigger fired on the reset-ASSERT edge (PC3 1->0,
         // pre-clear), so on a fast SD load the firmware's clear then wiped the loaded
         // image and the ROM ran InitUtil every boot (MAME ground truth: it injects
-        // PRAM at the post-clear reset-release). Also
+        // PRAM at the post-clear reset-release; see docs/mame_pram_findings.md). Also
         // require pram_ready (the SD image is in pram[], or no image/timeout). The
         // 68020 is held in reset until pram_loaded (see reset_680x0 above), so it
         // never reads pre-copy PRAM.
-        if (!pram_loaded && !reset_680x0_latched && pram_ready) begin
-            // Copy PRAM to internal RAM: PRAM[0-255] -> CPU 0x100-0x1FF
-            // Offset 0x70 = (0x100 - 0x90) to convert CPU address to intram index.
-            // Blocking `=` in the loop (per the sim BLKLOOPINIT lint); each
-            // iteration writes a different index, so behavior matches `<=`.
-            for (pram_idx = 0; pram_idx < 256; pram_idx = pram_idx + 1) begin
-                intram[pram_idx + 16'h70] = pram[pram_idx];
-            end
-            // Seed RTC seconds (CPU 0xAB-0xAE -> intram[0x1B-0x1E]) from the host
-            intram[16'hAB - 16'h90] <= timestamp[31:24];
-            intram[16'hAC - 16'h90] <= timestamp[23:16];
-            intram[16'hAD - 16'h90] <= timestamp[15:8];
-            intram[16'hAE - 16'h90] <= timestamp[7:0];
-            pram_loaded <= 1'b1;
+        if (!pram_loaded && !pram_copy_busy && !reset_680x0_latched && pram_ready) begin
+            pram_copy_busy <= 1'b1;
+            pram_copy_idx  <= 9'd0;
             `ifdef SIMULATION
-            $display("EGRET_PRAM: Loading PRAM and RTC time (post-clear release)");
+            $display("EGRET_PRAM: Loading PRAM and RTC time (post-clear release, sequential)");
             `endif
+        end else if (pram_copy_busy) begin
+            // Copy PRAM to internal RAM: PRAM[0-255] -> CPU 0x100-0x1FF
+            // (offset 0x70 = 0x100 - 0x90), then seed RTC seconds
+            // (CPU 0xAB-0xAE -> intram[0x1B-0x1E]) from the host timestamp.
+            // ★ mac_seconds: the host gives a UNIX epoch (1970); the Mac RTC
+            // counts seconds since 1904-01-01. Without the 2,082,844,800 s
+            // offset the guest ran with correct wall time but year 1960 (the
+            // 66-year offset is exactly 24,107 days, and 1904->1970 and
+            // 1960->2026 contain the same number of leap days, so the error
+            // hid in the menu-bar clock and only showed in dates). Wraps in
+            // 2040, when the 32-bit Mac epoch ends anyway.
+            case (pram_copy_idx)
+                9'd256:  intram[16'hAB - 16'h90] <= mac_seconds[31:24];
+                9'd257:  intram[16'hAC - 16'h90] <= mac_seconds[23:16];
+                9'd258:  intram[16'hAD - 16'h90] <= mac_seconds[15:8];
+                9'd259:  intram[16'hAE - 16'h90] <= mac_seconds[7:0];
+                default: intram[pram_copy_idx + 9'h070] <= pram_copy_rdata;
+            endcase
+            if (pram_copy_idx == 9'd259) begin
+                pram_copy_busy <= 1'b0;
+                pram_loaded    <= 1'b1;
+            end else
+                pram_copy_idx <= pram_copy_idx + 9'd1;
         end else if (ram_cs && !cpu_wr && cen) begin  // !cpu_wr means write
             intram[ram_addr] <= cpu_dout;
         `ifdef VERBOSE_TRACE
@@ -787,6 +855,26 @@ always @(posedge clk) begin
 end
 assign pram_save_data = pram[pram_save_addr];
 assign pram_wr_stb    = pram_region_wr;
+
+`ifdef SIMULATION
+// PRAM write-path witness (2026-08-19, the "colors reset every boot" report):
+// counts firmware writes that reach the canonical pram[] and checksums the
+// array, so a sim boot can prove whether guest/ROM PRAM writes actually land.
+integer pw_cnt = 0;
+integer pw_i;
+reg [15:0] pw_sum;
+always @(posedge clk) begin
+    if (pram_region_wr) begin
+        pw_cnt = pw_cnt + 1;
+        if (pw_cnt <= 8 || pw_cnt % 64 == 0) begin
+            pw_sum = 0;
+            for (pw_i = 0; pw_i < 256; pw_i = pw_i + 1) pw_sum = pw_sum + pram[pw_i];
+            $display("PRAM_WITNESS: write #%0d addr=%02x data=%02x pram_sum=%04x @%0t",
+                     pw_cnt, pram_wr_idx, cpu_dout, pw_sum, $time);
+        end
+    end
+end
+`endif
 
 `ifdef VERBOSE_TRACE
 // Debug stack reads around RTS execution
@@ -858,7 +946,13 @@ always @(*) begin
             end
             5'h08: cpu_din_r = timer_ctrl;     // Timer control
             5'h09: cpu_din_r = timer_counter;  // Timer counter (8-bit, free-running)
-            5'h12: cpu_din_r = onesec_ctrl;    // One-second timer control
+            // One-second timer control. Reads must include the FIRED flag in
+            // bit 6 (MAME m68hc05e1: seconds_tick does m_onesec |= 0x40, visible
+            // on read until the firmware writes bit6=0). Without it, any RMW bit
+            // op on $12 (e.g. BSET 5,$12 in the set-time path) reads bit6=0 and
+            // writes bit6=0 back — spuriously acking a pending second. The ISR's
+            // BCLR 6,$12 still clears the flag through the same write path.
+            5'h12: cpu_din_r = onesec_ctrl | (onesec_irq_flag ? 8'h40 : 8'h00);
             default: cpu_din_r = 8'h00;  // Unmapped ports return 0 (makes bit tests fail safely)
         endcase
     end else if (ram_cs) begin
@@ -901,7 +995,11 @@ end
 // ============================================================================
 m68hc05_core u_cpu (
     .clk(clk),
-    .cen(cen),         // 4 MHz clock enable (32 MHz / 8)
+    // cen gated by pram_copy_busy: the HC05 is frozen for the ~8 µs sequential
+    // PRAM boot-copy so the copy stays atomic from firmware's point of view —
+    // identical observable behavior to the old single-cycle burst copy. The
+    // one-second timer keeps counting (8 µs once per boot is noise).
+    .cen(cen && !pram_copy_busy),  // 4 MHz clock enable (32 MHz / 8)
     .rst(~reset),      // m68hc05_core uses active-low reset
     .irq(combined_irq_n),     // External IRQ (active-low) -> $FFFA
     .timer_irq(timer_irq_n),  // Timer interrupt (active-low) -> $FFF8
@@ -1027,14 +1125,11 @@ always @(posedge clk) begin
         if (via_byteack_in_stable != via_byteack_prev) begin
             $display("EGRET[%0d]: BYTEACK %b->%b", cycle_count, via_byteack_prev, via_byteack_in_stable);
         end
-`ifdef EGRET_VERBOSE
-        // Periodic PC dump when TIP is active (every 256 cycles).
-        // High-frequency idle-loop spam — opt-in via +define+EGRET_VERBOSE.
+        // Periodic PC dump when TIP is active (every 256 cycles)
         if (!via_tip_effective && cycle_count[7:0] == 8'h00) begin
             $display("EGRET[%0d]: PC=%04x TIP_active PB_in=%02x PB_out=%02x PB_ddr=%02x",
                      cycle_count, last_pc, pb_in, pb_out, pb_ddr);
         end
-`endif
 `endif
 
         // Track program counter
@@ -1049,10 +1144,7 @@ always @(posedge clk) begin
                 $display("EGRET_SRDBG[%0d]: PC=0x%04x BYTEACK=%b TIP=%b TREQ_out=%b CB1out=%b",
                          cycle_count, addr13, via_byteack_in_stable, via_tip_stable, pb_out[1], pb_out[4]);
 `endif
-`ifdef EGRET_VERBOSE
-            // Track key init milestones. The HC05 loops through the COMM ($12C2)
-            // and SESSION ($132B) handler addresses every idle iteration, so these
-            // flood the log (~46k lines each) — opt-in via +define+EGRET_VERBOSE.
+`ifdef SIMULATION
             // Track key init milestones
             if (addr13 == 13'h0FAF)
                 $display("EGRET[%0d]: >>> INIT RESTART ($0FAF)", cycle_count);

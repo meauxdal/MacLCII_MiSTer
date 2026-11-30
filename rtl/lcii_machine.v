@@ -17,9 +17,13 @@
 //   handshake outputs, CB1/CB2 its shift clock and data.  CA1 is the V8's
 //   60.15 Hz tick.
 //
-// NOT HERE YET - Egret (PB3 and CB1 idle high), the pseudo-VIA (no
-//   interrupts, no config register writes), the ASC, Ariel and the video:
-//   their windows read $00.
+// EGRET (MAME egret.cpp)
+//   MacLC_MiSTer's 68HC05 running Apple's 341S0850 firmware: ADB, PRAM, the
+//   RTC, and the 68030's reset (Port C bit 3; the rest of the board only sees
+//   reset_n).
+//
+// NOT HERE YET - the pseudo-VIA (no interrupts, no config register writes),
+//   the ASC, Ariel and the video: their windows read $00.
 
 `timescale 1ns/1ps
 
@@ -46,6 +50,20 @@ module lcii_machine #(
   // the programmer's switch
   input         nmi_n,
   input         pace_en,
+
+  // the keyboard, the mouse and the time, from hps_io
+  input  [10:0] ps2_key,
+  input  [24:0] ps2_mouse,
+  input   [2:0] osd_chord,             // Control-Reset, Control-Command-Reset, Control-Command-Esc
+  output        capslock,              // the keyboard's Caps Lock LED
+  input  [32:0] timestamp,
+  // Egret's PRAM, for persistence (MacSE30.sv's se30_pram); reset_n waits for its load
+  input         pram_h_we,
+  input   [7:0] pram_h_addr,
+  input   [7:0] pram_h_wdata,
+  input   [7:0] pram_h_raddr,
+  output  [7:0] pram_h_rdata,
+  output        pram_wr,               // the Mac wrote PRAM
 
   // the internal drive's disk (se30_fdhd's disk interface)
   input         disk_in,
@@ -99,11 +117,13 @@ module lcii_machine #(
   wire  [2:0] cpu_fc, ipl_n;
   wire  [1:0] cpu_siz, dsack_n;
   wire        c16_en = phi1;
+  wire        egret_reset_680x0;
+  wire        cpu_reset_n = reset_n && !egret_reset_680x0;
 
   // post_en 0: the write buffer assumes a 32-bit RAM port (the LC II's is
   // 16-bit).  No CDIS* line on this board.
   tg68k cpu (
-    .clk(clk), .clk_k(clk_k), .phi1(phi1), .phi2(phi2), .reset_n(reset_n),
+    .clk(clk), .clk_k(clk_k), .phi1(phi1), .phi2(phi2), .reset_n(cpu_reset_n),
     .ecs(ecs), .cpu_addr(cpu_addr), .cpu_as_n(cpu_as_n), .cpu_ds_n(cpu_ds_n), .cpu_rw_n(cpu_rw_n),
     .cpu_fc(cpu_fc), .cpu_siz(cpu_siz), .cpu_dout(cpu_dout), .cpu_din(cpu_din),
     .dsack_n(dsack_n), .berr(berr), .ipl_n(ipl_n),
@@ -155,9 +175,12 @@ module lcii_machine #(
   wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata;
   wire  [7:0] via1_pa_out, via1_pa_oe, via1_pb_out, via1_pb_oe;
   wire  [7:0] via1_pa_ext = {scc_w_req_n, 7'h54};
-  wire  [7:0] via1_pb_ext = 8'b0000_1000;            // PB3: Egret's session, idle
+  wire        via1_cb2_out, via1_cb2_oe;
+  wire        egret_treq, egret_cb1, egret_cb2, egret_cb2_oe;
+  wire  [7:0] via1_pb_ext = 8'h08;                   // PB3: Egret's session (open drain), pulled up
   wire  [7:0] via1_pa_pin = (via1_pa_oe & via1_pa_out) | (~via1_pa_oe & via1_pa_ext);
-  wire  [7:0] via1_pb_pin = (via1_pb_oe & via1_pb_out) | (~via1_pb_oe & via1_pb_ext);
+  wire  [7:0] via1_pb_mux = (via1_pb_oe & via1_pb_out) | (~via1_pb_oe & via1_pb_ext);
+  wire  [7:0] via1_pb_pin = {via1_pb_mux[7:4], via1_pb_mux[3] && !egret_treq, via1_pb_mux[2:0]};
 
   assign dev_rdata = via1_sel ? via1_rdata : swim_sel ? swim_rdata :
                      (scsi_sel || scsi_dack) ? scsi_rdata : scc_sel ? scc_rdata : 8'h00;
@@ -170,9 +193,40 @@ module lcii_machine #(
     .pb_in(via1_pb_pin), .pb_out(via1_pb_out), .pb_oe(via1_pb_oe),
     .ca1(tick_n),
     .ca2_in(1'b1), .ca2_out(), .ca2_oe(),
-    .cb1_in(1'b1), .cb1_out(), .cb1_oe(),             // Egret's shift clock
-    .cb2_in(1'b1), .cb2_out(), .cb2_oe(),             // Egret's data
+    .cb1_in(egret_cb1), .cb1_out(), .cb1_oe(),        // Egret's shift clock
+    .cb2_in(egret_cb2_oe ? egret_cb2 : 1'b1), .cb2_out(via1_cb2_out), .cb2_oe(via1_cb2_oe),
     .dbg_ifr(), .dbg_ier());
+
+  // ----------------------------------------------------------- Egret
+  // PB5 (the system session) holds while the ROM turns it to an input to read
+  // PB3; PB4 (VIA full) is the output register.
+  reg         via1_tip = 1'b0;
+  always @(posedge clk)
+    if (!via_reset_n)          via1_tip <= 1'b0;
+    else if (via1_pb_oe[5])    via1_tip <= via1_pb_out[5];
+
+  // the ADB line: open collector, Egret's PA7 and the devices pull it low
+  wire        egret_adb_out, adb_dev_line;
+
+  egret_wrapper #(.ONESEC_TICKS(22'd3916799)) egret (   // cen is clk / 8
+    .clk(clk), .clk8_en(c16_en), .reset(!reset_n), .timestamp(timestamp),
+    .via_tip(via1_tip), .via_byteack_in(via1_pb_out[4]), .cuda_treq(egret_treq), .cuda_byteack(),
+    .cuda_cb1(egret_cb1), .via_cb2_in(via1_cb2_oe ? via1_cb2_out : 1'b1),
+    .cuda_cb2(egret_cb2), .cuda_cb2_oe(egret_cb2_oe),
+    .via_sr_read(1'b0), .via_sr_write(1'b0), .via_sr_ext_clk(1'b0), .via_sr_dir(1'b0), .cuda_sr_irq(),
+    .cuda_portb(), .cuda_portb_oe(),
+    .adb_data_in(!egret_adb_out && adb_dev_line), .adb_data_out(egret_adb_out),
+    .reset_680x0(egret_reset_680x0), .nmi_680x0(),
+    .pram_load_wr(pram_h_we), .pram_load_addr(pram_h_addr), .pram_load_data(pram_h_wdata),
+    .pram_save_addr(pram_h_raddr), .pram_save_data(pram_h_rdata), .pram_wr_stb(pram_wr),
+    .pram_ready(1'b1),
+    .dbg_cen(), .dbg_port_test_done(), .dbg_handshake_done(), .dbg_treq(), .dbg_tip_in(),
+    .dbg_byteack_in(), .dbg_pb_out(), .dbg_pc_out(), .dbg_cpu_running());
+
+  // the keyboard (address 2) and the mouse (address 3)
+  adb_device adb (
+    .clk(clk), .reset(!cpu_reset_n), .host_line(!egret_adb_out), .dev_line(adb_dev_line),
+    .ps2_key(ps2_key), .ps2_mouse(ps2_mouse), .osd_chord(osd_chord), .capslock(capslock));
 
   // ------------------------------------------------------------ SWIM
   // One internal FDHD on /ENBL1; the LC II has no external drive port.
