@@ -28,7 +28,7 @@
 //   The pace (plan 1.17.5): the kernel runs its internal work about twice
 //   as fast as a 68030, so each instruction is held, at the kernel's decode
 //   beat, to the manual's instruction time - UM Section 11's tables
-//   (se30_pace030.v) by Equation 11-2, the bus cycles' wait states added
+//   (pace030.v) by Equation 11-2, the bus cycles' wait states added
 //   as 11.5 adds them.  Only the step into the next instruction waits;
 //   cycles and acknowledges never do.  pace_en low runs unpaced.
 //
@@ -56,7 +56,7 @@
 //   makes an F-line instruction to it trap to its emulator vector
 //   instead of hanging the processor (030 UM 10.5.2.8).
 //
-//   The instruction cache (plan 1.16, se30_cache030.v): a fetch that hits
+//   The instruction cache (plan 1.16, cache030.v): a fetch that hits
 //   is answered from it one C16M clock after the request, with no bus
 //   cycle - no ECS, no AS* (the 68030 starts the cycle and aborts it on a
 //   hit; our memory controller takes ECS as a committed start, plan 3.2,
@@ -423,7 +423,7 @@ module tg68k #(
   wire  [1:0] pb_ln    = pb_lane + 2'd1;
   wire  [7:0] pb_nbyte = pb_lanes[31 - 8 * pb_ln -: 8];
   wire        c_clk    = KCLK ? clk_k : clk;
-  se30_cache030 #(.ASYNC(KCLK)) cache (
+  cache030 #(.ASYNC(KCLK)) cache (
     .clk(c_clk), .reset_n(reset_n),
     .cacr(k_cacr[13:0] & ~{5'b0, coff[0], 7'b0, coff[1]}), .caar(k_cache_op_addr[7:2]), .cdis(KCLK ? kk_cdis : cdis),   // coff: EI/ED cleared
     .la(k_addr_log[31:2]), .fc(k_fc), .i_hit(i_hit), .i_lnew(i_lnew), .i_q(i_q),
@@ -907,7 +907,7 @@ module tg68k #(
   // - the step is withheld until the instruction just run has been on the
   // clock for its budget, UM Section 11.3's Equation 11-2: the effective-
   // address part's and the operation part's I-cache-case clocks
-  // (se30_pace030.v, the manual's tables), each less its overlap with the
+  // (pace030.v, the manual's tables), each less its overlap with the
   // part before, min(head, tail of the previous part); plus, as 11.5 adds
   // wait states, every bus cycle's clocks beyond the tables' two (a
   // continuation beat of a long through a narrow port counts whole, as the
@@ -955,7 +955,7 @@ module tg68k #(
   // KCLK: the decoder reads the opcode p_op holds after the coming phi1 edge
   // (item 5 of STAGE 1 DESIGN, below), and its answer is registered there
   wire [15:0] p_op_n;
-  se30_pace030 pace (
+  pace030 pace (
     .op(KCLK ? p_op_n : p_op), .ea_on(d_ea_on), .ea_ophead(d_ea_ophead), .ea_h(d_ea_h), .ea_t(d_ea_t), .ea_cc(d_ea_cc),
     .op_h(d_op_h), .op_t(d_op_t), .op_cc(d_op_cc), .op_cc_t(d_op_cc_t), .br(d_br), .mvm(d_mvm), .row(d_row));
   // the decoder's answer, registered: settled two clocks before the earliest next decision

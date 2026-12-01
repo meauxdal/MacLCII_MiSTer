@@ -20,7 +20,7 @@
 // The SE/30's five come from one VCO at 940.032 MHz through integer
 // counters (30, 10, 10, 10, 10), so they are related clocks and STA times
 // every crossing exactly (MacSE30.sdc).  The three phases are
-// rtl/se30_sdram.v's header.
+// rtl/sdram.v's header.
 //
 // The IIcx (KNOWN ISSUES 24, 2026-10-23): the card's dot clock must come
 // from this PLL - the framework's HDMI clock switch takes CLK_VIDEO only

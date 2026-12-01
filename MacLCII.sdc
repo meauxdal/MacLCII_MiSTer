@@ -26,7 +26,7 @@ derive_clock_uncertainty
 # ----------------------------------------------------------------------------
 # The controller samples the machine's request bundle (start, request, R/W,
 # address, byte enables, write data, the download port) on the SECOND clk_mem
-# edge after each clk_sys edge - rtl/se30_sdram.v, sample_en and the xs_*
+# edge after each clk_sys edge - rtl/sdram.v, sample_en and the xs_*
 # registers - because the bundle is the kernel's address adder and the beat
 # engine's byte routing: 12 logic levels, 15.1 ns of data delay in the first
 # compile (2026-09-27), against the 10.6 ns single-cycle window between the
@@ -36,8 +36,8 @@ derive_clock_uncertainty
 # controller's outputs to GLUE (ack, read data) are honest single-cycle paths
 # and passed (+2.9 ns).  The phi_q register is NOT in the set: it is sampled
 # on the first edge, and is a register-to-register hop.
-set_multicycle_path -setup -end 2 -from [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] -to [get_keepers {*|se30_sdram:sdram|xs_*}]
-set_multicycle_path -hold  -end 1 -from [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] -to [get_keepers {*|se30_sdram:sdram|xs_*}]
+set_multicycle_path -setup -end 2 -from [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] -to [get_keepers {*|sdram:sdram|xs_*}]
+set_multicycle_path -hold  -end 1 -from [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] -to [get_keepers {*|sdram:sdram|xs_*}]
 
 # ----------------------------------------------------------------------------
 # SDRAM interface I/O constraints (plan 3.2; MacLC's 2026-09-12 derivation,
@@ -67,7 +67,7 @@ create_generated_clock -name sdram_clk -invert \
 set_input_delay  -clock sdram_clk -max 6.5 [get_ports {SDRAM_DQ[*]}]
 set_input_delay  -clock sdram_clk -min 2.5 [get_ports {SDRAM_DQ[*]}]
 
-# The read-data capture (plan 3.8 item 18, 4.11 item 8).  rtl/se30_sdram.v
+# The read-data capture (plan 3.8 item 18, 4.11 item 8).  rtl/sdram.v
 # captures read data in ONE I/O-cell register, dq_q, whose clock a clock
 # control block selects at power-up between capture A (clk_capa, 0.266 ns
 # before clk_mem's edge) and capture B (clk_capb, 2.261 ns before), by a
@@ -90,7 +90,7 @@ set_input_delay  -clock sdram_clk -min 2.5 [get_ports {SDRAM_DQ[*]}]
 # tuning one capture as far as it could go), and the flow's summary would
 # always say "not met".  The chains are pinned to zero in MacSE30.qsf, so
 # the capture's timing is the silicon's and the experiment's.  The
-# constraint itself, read by sta_corners.tcl (it sets se30_time_capture
+# constraint itself, read by sta_corners.tcl (it sets sdram_time_capture
 # before read_sdc): from sdram_clk's rising edge (6.38 ns after clk_mem's)
 # the first rising edge of either capture clock is inside the same period
 # and the word is valid only from 10.5 ns after the launch, so the capture
@@ -102,10 +102,10 @@ set_input_delay  -clock sdram_clk -min 2.5 [get_ports {SDRAM_DQ[*]}]
 # exactly the physical requirement that the NEXT word (launched a period
 # later) must not reach the register before the capture edge, and the STA
 # must check it.
-if {[info exists ::se30_time_capture]} {
-  set_multicycle_path -setup -end 2 -from [get_clocks {sdram_clk}] -to [get_keepers {*|se30_sdram:sdram|dq_q[*]}]
+if {[info exists ::sdram_time_capture]} {
+  set_multicycle_path -setup -end 2 -from [get_clocks {sdram_clk}] -to [get_keepers {*|sdram:sdram|dq_q[*]}]
 } else {
-  set_false_path -from [get_clocks {sdram_clk}] -to [get_keepers {*|se30_sdram:sdram|dq_q[*]}]
+  set_false_path -from [get_clocks {sdram_clk}] -to [get_keepers {*|sdram:sdram|dq_q[*]}]
 }
 
 # The two capture clocks never run the same register at the same time -
@@ -118,7 +118,7 @@ set_clock_groups -exclusive \
   -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}] \
   -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[4].gpll~PLL_OUTPUT_COUNTER|divclk}]
 
-# From dq_q onward (rtl/se30_sdram.v's timeline) every path is an ordinary
+# From dq_q onward (rtl/sdram.v's timeline) every path is an ordinary
 # single-cycle one and takes no credit: dq_q -> dq_w on the capture clock
 # (a full period for the cell-to-fabric path, which is most of one at the
 # slow corner); dq_w -> dq_m on clk_mem's FALLING edge, 5.6 ns from A's

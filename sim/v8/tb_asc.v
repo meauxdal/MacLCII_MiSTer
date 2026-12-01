@@ -1,6 +1,6 @@
 // tb_asc.v - the ASC behind v8.v, hooked up as in lcii_machine.v, its
 // interrupt through the pseudo-VIA to IPL 2.
-// Run: iverilog -g2012 -o tb sim/v8/tb_asc.v rtl/v8.v rtl/asc.sv rtl/pseudovia.sv && vvp tb
+// Run: iverilog -g2012 -o tb sim/v8/tb_asc.v rtl/v8.v rtl/v8_asc.sv rtl/pseudovia.sv && vvp tb
 
 `timescale 1ns/1ps
 
@@ -36,7 +36,7 @@ module tb_asc;
     .simm_size(2'd0), .board_4m(1'b1), .cfg_we(cfg_we), .cfg_wdata(cfg_wdata), .overlay(),
     .via1_irq_n(1'b1), .pvia_irq_n(!pvia_irq), .scc_irq_n(1'b1), .nmi_n(1'b1));
 
-  asc asc (
+  v8_asc asc (
     .clk(clk), .reset(!reset_n),
     .cs(asc_sel), .addr(dev_addr[11:0]), .data_in(dev_wdata), .data_out(asc_rdata),
     .we(dev_strobe && c16 && !dev_rw), .rd(dev_rw),

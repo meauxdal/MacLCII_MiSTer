@@ -7,7 +7,7 @@
 //   V8 and the devices take c16_en = phi1.
 //
 // THE MEMORY PORT
-//   The V8's: one 32-bit access per cycle to se30_sdram, longword address
+//   The V8's: one 32-bit access per cycle to sdram, longword address
 //   (bank B at 0, the SIMM at 4 MB, VRAM at 12 MB, ROM at 24 MB).
 //   mem_start is ECS with a RAM, VRAM or ROM address.
 //
@@ -53,7 +53,7 @@ module lcii_machine #(
   input         reset_n,
   input   [1:0] simm_size,             // 0 none, 1 2 MB, 2 4 MB, 3 8 MB
 
-  // the memory port, to se30_sdram
+  // the memory port, to sdram
   output        mem_start,
   output        mem_req,
   output        mem_we,
@@ -74,7 +74,7 @@ module lcii_machine #(
   input   [2:0] osd_chord,             // Control-Reset, Control-Command-Reset, Control-Command-Esc
   output        capslock,              // the keyboard's Caps Lock LED
   input  [32:0] timestamp,
-  // Egret's PRAM, for persistence (MacSE30.sv's se30_pram); reset_n waits for its load
+  // Egret's PRAM, for persistence (MacSE30.sv's pram); reset_n waits for its load
   input         pram_h_we,
   input   [7:0] pram_h_addr,
   input   [7:0] pram_h_wdata,
@@ -82,7 +82,7 @@ module lcii_machine #(
   output  [7:0] pram_h_rdata,
   output        pram_wr,               // the Mac wrote PRAM
 
-  // the internal drive's disk (se30_fdhd's disk interface)
+  // the internal drive's disk (fdhd's disk interface)
   input         disk_in,
   output        disk_eject,
   output  [6:0] disk_cyl,
@@ -240,7 +240,7 @@ module lcii_machine #(
                      pvia_sel ? pvia_rdata : asc_sel ? asc_rdata :
                      ariel_sel ? ariel_rdata : 8'h00;
 
-  se30_via via1 (
+  via6522 via1 (
     .clk(clk), .c16_en(c16_en), .reset_n(via_reset_n), .e_clk(e_clk),
     .sel(via1_sel), .strobe(dev_strobe), .rs(dev_addr[12:9]), .rw(dev_rw), .wdata(dev_wdata),
     .rdata(via1_rdata), .irq_n(via1_irq_n),
@@ -263,7 +263,7 @@ module lcii_machine #(
   // the ADB line: open collector, Egret's PA7 and the devices pull it low
   wire        egret_adb_out, adb_dev_line;
 
-  egret_wrapper #(.ONESEC_TICKS(22'd3916799)) egret (   // cen is clk / 8
+  egret #(.ONESEC_TICKS(22'd3916799)) egret (   // cen is clk / 8
     .clk(clk), .clk8_en(c16_en), .reset(!reset_n), .timestamp(timestamp),
     .via_tip(via1_tip), .via_byteack_in(via1_pb_out[4]), .cuda_treq(egret_treq), .cuda_byteack(),
     .cuda_cb1(egret_cb1), .via_cb2_in(via1_cb2_oe ? via1_cb2_out : 1'b1),
@@ -296,7 +296,7 @@ module lcii_machine #(
     .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set));
 
   // ------------------------------------------------------------- ASC
-  asc asc (
+  v8_asc asc (
     .clk(clk), .reset(!via_reset_n),
     .cs(asc_sel), .addr(dev_addr[11:0]), .data_in(dev_wdata), .data_out(asc_rdata),
     .we(dev_strobe && c16_en && !dev_rw), .rd(dev_rw),
@@ -310,7 +310,7 @@ module lcii_machine #(
   wire  [7:0] ariel_index;
   wire [23:0] ariel_rgb;
 
-  ariel_ramdac ariel (
+  ariel ariel (
     .clk_sys(clk), .clk_pix(clk_pix), .reset(!reset_n),
     .reg_addr(dev_addr[11:1]), .uds_n(dev_addr[0]), .lds_n(!dev_addr[0]),
     .data_in(dev_wdata), .data_out(ariel_rdata),
@@ -333,7 +333,7 @@ module lcii_machine #(
   wire [17:0] vid_raddr, vid_base;
   wire [15:0] vid_rdata;
 
-  maclc_v8_video video (
+  v8_video video (
     .clk_sys(clk_pix), .clk8_en_p(1'b0), .pix_ce(1'b1), .reset(vid_reset),
     .video_mode(pvia_vcfg[2:0]), .monitor_id(monitor_id), .iie_mode(pvia_cfg[0]),
     .test_bypass_vram(1'b0), .test_pattern_sel(2'b00),
@@ -368,7 +368,7 @@ module lcii_machine #(
   wire        enbl1_n, fdhd_sense, swim_wrdata, swim_wrreq_n;
   wire  [3:0] swim_ph_pin = (swim_ph_oe & swim_ph) | ~swim_ph_oe;
 
-  se30_swim swim (
+  swim swim (
     .clk(clk), .c16_en(c16_en), .reset_n(via_reset_n),
     .sel(swim_sel), .strobe(dev_strobe), .rs(dev_addr[12:9]), .wdata(dev_wdata), .rdata(swim_rdata),
     .ph_out(swim_ph), .ph_oe(swim_ph_oe), .ph_in(swim_ph_pin),
@@ -376,7 +376,7 @@ module lcii_machine #(
     .wrdata(swim_wrdata), .wrreq_n(swim_wrreq_n), .hdsel(),
     .dbg(), .dbg_vread());
 
-  se30_fdhd fdhd_int (
+  fdhd fdhd_int (
     .clk(clk), .c16_en(c16_en), .reset_n(reset_n),
     .enbl_n(enbl1_n), .ph(swim_ph_pin), .sel(via1_pa_pin[5]),
     .sense(fdhd_sense), .disk_in(disk_in), .eject(disk_eject),
@@ -390,7 +390,7 @@ module lcii_machine #(
   // the 53C80 at $F10000 and its DMA at $F12000 ($F06000 once DRQ is up);
   // A6-A4 select the register
   wire scsi_stb = dev_strobe && c16_en && (scsi_sel || scsi_dack);
-  se30_scsi #(.CDROM_EN(CDROM_EN)) scsi (
+  scsi_bus #(.CDROM_EN(CDROM_EN)) scsi (
     .clk(clk), .reset_n(via_reset_n), .sys_reset_n(reset_n),
     .cs(scsi_sel), .dack(scsi_dack), .rd(scsi_stb && dev_rw), .wr(scsi_stb && !dev_rw),
     .rs(dev_addr[6:4]), .wdata(dev_wdata), .rdata(scsi_rdata), .drq(scsi_drq), .irq(scsi_irq),
@@ -402,7 +402,7 @@ module lcii_machine #(
   // ------------------------------------------------------------- SCC
   // the 85C30 at $F04000: A1 is A/B, A2 is D/C; no reset pin
   wire scc_stb = dev_strobe && c16_en && scc_sel;
-  se30_scc scc (
+  scc8530 scc (
     .clk(clk), .c16_en(c16_en), .c3m_en(c3m_en), .reset_n(reset_n),
     .stb(scc_stb), .rd(dev_rw), .a1(dev_addr[1]), .a2(dev_addr[2]), .wdata(dev_wdata), .rdata(scc_rdata),
     .irq_n(scc_irq_n),

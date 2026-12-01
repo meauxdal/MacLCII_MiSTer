@@ -1,6 +1,6 @@
 // tb_ariel.v - Ariel behind v8.v, hooked up as in lcii_machine.v: one
 // register access per byte cycle, reads and writes.
-// Run: iverilog -g2012 -o tb sim/v8/tb_ariel.v rtl/v8.v rtl/ariel_ramdac.sv && vvp tb
+// Run: iverilog -g2012 -o tb sim/v8/tb_ariel.v rtl/v8.v rtl/ariel.sv && vvp tb
 
 `timescale 1ns/1ps
 
@@ -36,7 +36,7 @@ module tb_ariel;
     .simm_size(2'd0), .board_4m(1'b1), .cfg_we(1'b0), .cfg_wdata(8'h00), .overlay(),
     .via1_irq_n(1'b1), .pvia_irq_n(1'b1), .scc_irq_n(1'b1), .nmi_n(1'b1));
 
-  ariel_ramdac ariel (
+  ariel ariel (
     .clk_sys(clk), .clk_pix(clk), .reset(!reset_n),
     .reg_addr(dev_addr[11:1]), .uds_n(dev_addr[0]), .lds_n(!dev_addr[0]),
     .data_in(dev_wdata), .data_out(ariel_rdata),

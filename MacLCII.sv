@@ -207,7 +207,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(1), .VDNUM(7)) hps_io
 // rtl/pll: clk_sys is 2 x C16M = 31.3344 MHz; clk_mem is 3 x clk_sys for the
 // SDRAM, phase-locked, and also clocks the framebuffer's DDR3 port;
 // clk_sdc, clk_capa and clk_capb are clk_mem shifted for the SDRAM chip's
-// clock and the two read-data captures (rtl/se30_sdram.v's header).  phi1
+// clock and the two read-data captures (rtl/sdram.v's header).  phi1
 // and phi2 mark C16M's edges, one clk_sys each, alternating.
 
 wire clk_sys, clk_mem, clk_sdc, clk_capa, clk_capb, pll_locked;
@@ -309,7 +309,7 @@ end
 ///////////////////////   RESET   ////////////////////////////////
 // Held from configuration until boot0.rom has been streamed, while any
 // download runs, until the SDRAM's power-up ladder is done, until the saved
-// PRAM is in (se30_pram's ready), and on the framework's, the OSD's and the
+// PRAM is in (pram's ready), and on the framework's, the OSD's and the
 // user button's reset.  The CPU's RESET instruction resets the peripherals
 // only (lcii_machine's reset_out_n).
 
@@ -366,7 +366,7 @@ wire [10:0] ps2_key_m = {ps2_key[10:9], !status[14] ? key_sc :
 wire        pram_h_we, pram_wr;
 wire  [7:0] pram_h_addr, pram_h_wdata, pram_h_raddr, pram_h_rdata;
 
-se30_pram pram (
+pram pram (
 	.clk(clk_sys), .reset(!lock_s[1]),
 	.osd_open(OSD_STATUS), .wipe(status[6]),
 	.img_mounted(img_mounted[VD_PRAM]), .img_present(img_size != 64'd0),
@@ -426,7 +426,7 @@ wire [23:0] de_addr, wr_addr;
 wire [15:0] de_wdata, wr_rdata;
 wire [11:0] cm_blk;
 
-se30_flp_loader flp_loader
+flp_loader flp_loader
 (
 	.clk(clk_sys), .reset_n(flp_reset_n),
 	.img_mounted(img_mounted[VD_FLOPPY]), .img_size(img_size), .img_readonly(img_readonly),
@@ -441,7 +441,7 @@ se30_flp_loader flp_loader
 	.dbg()
 );
 
-se30_flp_encoder flp_encoder
+flp_encoder flp_encoder
 (
 	.clk(clk_sys), .reset_n(flp_reset_n),
 	.disk_in(disk_in), .img_ds(ds_eff), .img_tags(img_tags), .img_800k(img_800k),
@@ -453,7 +453,7 @@ se30_flp_encoder flp_encoder
 	.dbg()
 );
 
-se30_flp_decoder flp_decoder
+flp_decoder flp_decoder
 (
 	.clk(clk_sys), .reset_n(flp_reset_n),
 	.disk_in(disk_in), .loading(flp_loading), .write_ok(!disk_wprot),
@@ -466,7 +466,7 @@ se30_flp_decoder flp_decoder
 	.dbg()
 );
 
-se30_flp_sdwriter flp_sdwriter
+flp_sdwriter flp_sdwriter
 (
 	.clk(clk_sys), .reset_n(flp_reset_n),
 	.img_mounted(img_mounted[VD_FLOPPY]), .loading(flp_loading), .write_ok(!disk_wprot),
@@ -481,7 +481,7 @@ se30_flp_sdwriter flp_sdwriter
 );
 
 // one drive: the second drive's ports idle
-se30_flp_dkmux flp_dkmux
+flp_dkmux flp_dkmux
 (
 	.clk(clk_sys), .reset_n(flp_reset_n),
 	.ld0_req(ld_req), .ld0_addr(ld_addr), .ld0_wdata(ld_wdata), .ld0_ack(ld_ack),
@@ -496,7 +496,7 @@ se30_flp_dkmux flp_dkmux
 );
 
 ///////////////////////   SDRAM   ////////////////////////////////
-// rtl/se30_sdram.v.  Its reset is the PLL's lock alone: the ladder is
+// rtl/sdram.v.  Its reset is the PLL's lock alone: the ladder is
 // content-preserving, so the ROM stays in SDRAM across resets.
 
 wire        mem_start, mem_req, mem_we, mem_ack;
@@ -504,7 +504,7 @@ wire [24:0] mem_addr;
 wire  [3:0] mem_be;
 wire [31:0] mem_wdata, mem_rdata;
 
-se30_sdram sdram
+sdram sdram
 (
 	.clk(clk_mem), .clk_sdc(clk_sdc), .clk_capa(clk_capa), .clk_capb(clk_capb), .phi(phi), .reset_n(pll_locked),
 	.ready(sdram_ready), .cap_sel(), .cap_ok(), .cap_fail_a(), .cap_fail_b(),

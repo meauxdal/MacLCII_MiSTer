@@ -16,7 +16,7 @@
 //               with the Egret's drive to form the observed line.
 //
 // Timing is in clk32 (32 MHz) cycles, scaled from the real HC05's measured
-// 4 MHz cell timing (egret_wrapper ADBLINE log): attention low ~6.7k, bit cell
+// 4 MHz cell timing (egret ADBLINE log): attention low ~6.7k, bit cell
 // ~0.9k ("0" high ~350 / "1" high ~600).
 // ============================================================================
 
