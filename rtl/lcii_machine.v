@@ -26,8 +26,12 @@
 //   MacLC_MiSTer's.  Its $01 is the V8's RAM config register.  The 53C80's
 //   IRQ and DRQ don't reach it (MAME maclc.cpp connects neither).
 //
-// NOT HERE YET - the ASC, Ariel and the video: their windows read $00, and
-//   the pseudo-VIA sees no ASC, VBL or slot interrupts.
+// ASC (MAME asc.cpp asc_v8_device)
+//   The V8's mono FIFO chip, on VIA1's reset like the other devices.  Its
+//   half-empty interrupt goes to the pseudo-VIA.
+//
+// NOT HERE YET - Ariel and the video: their windows read $00, and the
+//   pseudo-VIA sees no VBL or slot interrupts.
 
 `timescale 1ns/1ps
 
@@ -112,6 +116,7 @@ module lcii_machine #(
   output        dbg_as_n,
   output        dbg_berr,
   output        dbg_halted,
+  output signed [15:0] audio,          // the ASC, mono
   output        reset_out_n,           // the RESET instruction: the peripherals' reset
   output [63:0] dbg_regs               // {D6, D7}: the test manager's failure code and flags
 );
@@ -149,7 +154,7 @@ module lcii_machine #(
   wire  [7:0] dev_wdata, dev_rdata;
   wire        scsi_drq, scsi_irq;
   wire        via1_irq_n, scc_irq_n, scc_w_req_n;
-  wire        pvia_irq;
+  wire        pvia_irq, asc_irq;
   wire        pvia_irq_n = !pvia_irq;
   wire        pvia_cfg_set;
   wire  [7:0] pvia_cfg;
@@ -180,7 +185,7 @@ module lcii_machine #(
 
   // ------------------------------------------------------------ VIA1
   wire        via_reset_n = reset_n && reset_out_n;
-  wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata, pvia_rdata;
+  wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata, pvia_rdata, asc_rdata;
   wire  [7:0] via1_pa_out, via1_pa_oe, via1_pb_out, via1_pb_oe;
   wire  [7:0] via1_pa_ext = {scc_w_req_n, 7'h54};
   wire        via1_cb2_out, via1_cb2_oe;
@@ -192,7 +197,7 @@ module lcii_machine #(
 
   assign dev_rdata = via1_sel ? via1_rdata : swim_sel ? swim_rdata :
                      (scsi_sel || scsi_dack) ? scsi_rdata : scc_sel ? scc_rdata :
-                     pvia_sel ? pvia_rdata : 8'h00;
+                     pvia_sel ? pvia_rdata : asc_sel ? asc_rdata : 8'h00;
 
   se30_via via1 (
     .clk(clk), .c16_en(c16_en), .reset_n(via_reset_n), .e_clk(e_clk),
@@ -245,9 +250,16 @@ module lcii_machine #(
     .clk_sys(clk), .reset(!reset_n), .soft_rst(!reset_out_n),
     .addr(dev_addr), .data_in(dev_wdata), .data_out(pvia_rdata),
     .we(!dev_rw), .req(pvia_sel && (dev_rw || (dev_strobe && c16_en))),
-    .vblank_irq(1'b0), .slot_irq(1'b0), .asc_irq(1'b0), .scsi_irq(1'b0), .scsi_drq(1'b0),
+    .vblank_irq(1'b0), .slot_irq(1'b0), .asc_irq(asc_irq), .scsi_irq(1'b0), .scsi_drq(1'b0),
     .irq_out(pvia_irq), .ram_config(8'h00), .monitor_id(monitor_id), .video_config(),
     .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set));
+
+  // ------------------------------------------------------------- ASC
+  asc asc (
+    .clk(clk), .reset(!via_reset_n),
+    .cs(asc_sel), .addr(dev_addr[11:0]), .data_in(dev_wdata), .data_out(asc_rdata),
+    .we(dev_strobe && c16_en && !dev_rw), .rd(dev_rw),
+    .sample(audio), .irq(asc_irq));
 
   // ------------------------------------------------------------ SWIM
   // One internal FDHD on /ENBL1; the LC II has no external drive port.
