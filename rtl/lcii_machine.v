@@ -22,8 +22,12 @@
 //   RTC, and the 68030's reset (Port C bit 3; the rest of the board only sees
 //   reset_n).
 //
-// NOT HERE YET - the pseudo-VIA (no interrupts, no config register writes),
-//   the ASC, Ariel and the video: their windows read $00.
+// PSEUDO-VIA (MAME pseudovia.cpp, v8.cpp)
+//   MacLC_MiSTer's.  Its $01 is the V8's RAM config register.  The 53C80's
+//   IRQ and DRQ don't reach it (MAME maclc.cpp connects neither).
+//
+// NOT HERE YET - the ASC, Ariel and the video: their windows read $00, and
+//   the pseudo-VIA sees no ASC, VBL or slot interrupts.
 
 `timescale 1ns/1ps
 
@@ -50,6 +54,7 @@ module lcii_machine #(
   // the programmer's switch
   input         nmi_n,
   input         pace_en,
+  input   [3:0] monitor_id,            // the sense lines (MAME MONTYPE): 6 is 13" RGB
 
   // the keyboard, the mouse and the time, from hps_io
   input  [10:0] ps2_key,
@@ -144,7 +149,10 @@ module lcii_machine #(
   wire  [7:0] dev_wdata, dev_rdata;
   wire        scsi_drq, scsi_irq;
   wire        via1_irq_n, scc_irq_n, scc_w_req_n;
-  wire        pvia_irq_n = 1'b1;
+  wire        pvia_irq;
+  wire        pvia_irq_n = !pvia_irq;
+  wire        pvia_cfg_set;
+  wire  [7:0] pvia_cfg;
   wire        overlay;
 
   v8 v8 (
@@ -159,7 +167,7 @@ module lcii_machine #(
     .asc_sel(asc_sel), .swim_sel(swim_sel), .ariel_sel(ariel_sel), .pvia_sel(pvia_sel),
     .dev_strobe(dev_strobe), .dev_addr(dev_addr), .dev_rw(dev_rw), .dev_wdata(dev_wdata),
     .dev_rdata(dev_rdata), .scsi_drq(scsi_drq), .e_clk(e_clk), .c3m_en(c3m_en),
-    .simm_size(simm_size), .board_4m(1'b1), .cfg_we(1'b0), .cfg_wdata(8'h00), .overlay(overlay),
+    .simm_size(simm_size), .board_4m(1'b1), .cfg_we(pvia_cfg_set), .cfg_wdata(pvia_cfg), .overlay(overlay),
     .via1_irq_n(via1_irq_n), .pvia_irq_n(pvia_irq_n), .scc_irq_n(scc_irq_n), .nmi_n(nmi_n));
 
   assign mem_start = ecs && mem_early;
@@ -172,7 +180,7 @@ module lcii_machine #(
 
   // ------------------------------------------------------------ VIA1
   wire        via_reset_n = reset_n && reset_out_n;
-  wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata;
+  wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata, pvia_rdata;
   wire  [7:0] via1_pa_out, via1_pa_oe, via1_pb_out, via1_pb_oe;
   wire  [7:0] via1_pa_ext = {scc_w_req_n, 7'h54};
   wire        via1_cb2_out, via1_cb2_oe;
@@ -183,7 +191,8 @@ module lcii_machine #(
   wire  [7:0] via1_pb_pin = {via1_pb_mux[7:4], via1_pb_mux[3] && !egret_treq, via1_pb_mux[2:0]};
 
   assign dev_rdata = via1_sel ? via1_rdata : swim_sel ? swim_rdata :
-                     (scsi_sel || scsi_dack) ? scsi_rdata : scc_sel ? scc_rdata : 8'h00;
+                     (scsi_sel || scsi_dack) ? scsi_rdata : scc_sel ? scc_rdata :
+                     pvia_sel ? pvia_rdata : 8'h00;
 
   se30_via via1 (
     .clk(clk), .c16_en(c16_en), .reset_n(via_reset_n), .e_clk(e_clk),
@@ -227,6 +236,18 @@ module lcii_machine #(
   adb_device adb (
     .clk(clk), .reset(!cpu_reset_n), .host_line(!egret_adb_out), .dev_line(adb_dev_line),
     .ps2_key(ps2_key), .ps2_mouse(ps2_mouse), .osd_chord(osd_chord), .capslock(capslock));
+
+  // ------------------------------------------------------ pseudo-VIA
+  // Reads update data_out every clock while selected, ready for the V8's
+  // capture; writes land once, at the strobe.  Once the ROM writes $01, the
+  // V8's config follows it.
+  pseudovia pvia (
+    .clk_sys(clk), .reset(!reset_n), .soft_rst(!reset_out_n),
+    .addr(dev_addr), .data_in(dev_wdata), .data_out(pvia_rdata),
+    .we(!dev_rw), .req(pvia_sel && (dev_rw || (dev_strobe && c16_en))),
+    .vblank_irq(1'b0), .slot_irq(1'b0), .asc_irq(1'b0), .scsi_irq(1'b0), .scsi_drq(1'b0),
+    .irq_out(pvia_irq), .ram_config(8'h00), .monitor_id(monitor_id), .video_config(),
+    .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set));
 
   // ------------------------------------------------------------ SWIM
   // One internal FDHD on /ENBL1; the LC II has no external drive port.
