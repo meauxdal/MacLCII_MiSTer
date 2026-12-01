@@ -30,8 +30,15 @@
 //   The V8's mono FIFO chip, on VIA1's reset like the other devices.  Its
 //   half-empty interrupt goes to the pseudo-VIA.
 //
-// NOT HERE YET - Ariel and the video: their windows read $00, and the
-//   pseudo-VIA sees no VBL or slot interrupts.
+// VIDEO (MacLC_MiSTer's V8 scanout, Ariel and DDR3 framebuffer)
+//   The CPU reads and writes VRAM at SDRAM 12 MB; each write is also packed
+//   (line * words_per_line + column, the 1024-byte stride gap dropped) into
+//   the scanout copy in DDR3.  Scanout and Ariel's lookup run on clk_pix;
+//   clk_mem must be 2 x clk from the same PLL at zero phase (vram_ddr3).
+//   VBL goes to the pseudo-VIA, which also holds the depth and the sense
+//   lines.
+//
+// NOT HERE YET - the PDS slot interrupt.
 
 `timescale 1ns/1ps
 
@@ -117,6 +124,32 @@ module lcii_machine #(
   output        dbg_berr,
   output        dbg_halted,
   output signed [15:0] audio,          // the ASC, mono
+
+  // video
+  input         clk_pix,               // the monitor's dot clock
+  input         pix_hold,              // async: hold scanout (pixel PLL unlocked or retuning)
+  output        hsync,
+  output        vsync,
+  output        hblank,
+  output        vblank,
+  output        de,
+  output        ce_pix,
+  output  [7:0] vga_r,
+  output  [7:0] vga_g,
+  output  [7:0] vga_b,
+
+  // the framebuffer's DDR3 port (Avalon, clk_mem)
+  input         clk_mem,
+  output [28:0] ddr_address,
+  output  [7:0] ddr_burstcount,
+  output [63:0] ddr_writedata,
+  output  [7:0] ddr_byteenable,
+  output        ddr_read,
+  output        ddr_write,
+  input         ddr_waitrequest,
+  input         ddr_readdatavalid,
+  input  [63:0] ddr_readdata,
+
   output        reset_out_n,           // the RESET instruction: the peripherals' reset
   output [63:0] dbg_regs               // {D6, D7}: the test manager's failure code and flags
 );
@@ -159,6 +192,12 @@ module lcii_machine #(
   wire        pvia_cfg_set;
   wire  [7:0] pvia_cfg;
   wire        overlay;
+  wire        vram_we;
+  wire [17:0] vram_waddr;
+  wire  [1:0] vram_be;
+  wire [15:0] vram_wdata;
+  wire  [7:0] pvia_vcfg;
+  reg         vbl_meta, vblank_s;
 
   v8 v8 (
     .clk(clk), .c16_en(c16_en), .reset_n(reset_n),
@@ -167,7 +206,7 @@ module lcii_machine #(
     .dsack_n(dsack_n), .berr(berr), .ipl_n(ipl_n),
     .mem_early(mem_early), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_be(mem_be), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
-    .vram_we(), .vram_waddr(), .vram_be(), .vram_wdata(),
+    .vram_we(vram_we), .vram_waddr(vram_waddr), .vram_be(vram_be), .vram_wdata(vram_wdata),
     .via1_sel(via1_sel), .scc_sel(scc_sel), .scsi_sel(scsi_sel), .scsi_dack(scsi_dack),
     .asc_sel(asc_sel), .swim_sel(swim_sel), .ariel_sel(ariel_sel), .pvia_sel(pvia_sel),
     .dev_strobe(dev_strobe), .dev_addr(dev_addr), .dev_rw(dev_rw), .dev_wdata(dev_wdata),
@@ -185,7 +224,7 @@ module lcii_machine #(
 
   // ------------------------------------------------------------ VIA1
   wire        via_reset_n = reset_n && reset_out_n;
-  wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata, pvia_rdata, asc_rdata;
+  wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata, pvia_rdata, asc_rdata, ariel_rdata;
   wire  [7:0] via1_pa_out, via1_pa_oe, via1_pb_out, via1_pb_oe;
   wire  [7:0] via1_pa_ext = {scc_w_req_n, 7'h54};
   wire        via1_cb2_out, via1_cb2_oe;
@@ -197,7 +236,8 @@ module lcii_machine #(
 
   assign dev_rdata = via1_sel ? via1_rdata : swim_sel ? swim_rdata :
                      (scsi_sel || scsi_dack) ? scsi_rdata : scc_sel ? scc_rdata :
-                     pvia_sel ? pvia_rdata : asc_sel ? asc_rdata : 8'h00;
+                     pvia_sel ? pvia_rdata : asc_sel ? asc_rdata :
+                     ariel_sel ? ariel_rdata : 8'h00;
 
   se30_via via1 (
     .clk(clk), .c16_en(c16_en), .reset_n(via_reset_n), .e_clk(e_clk),
@@ -250,8 +290,8 @@ module lcii_machine #(
     .clk_sys(clk), .reset(!reset_n), .soft_rst(!reset_out_n),
     .addr(dev_addr), .data_in(dev_wdata), .data_out(pvia_rdata),
     .we(!dev_rw), .req(pvia_sel && (dev_rw || (dev_strobe && c16_en))),
-    .vblank_irq(1'b0), .slot_irq(1'b0), .asc_irq(asc_irq), .scsi_irq(1'b0), .scsi_drq(1'b0),
-    .irq_out(pvia_irq), .ram_config(8'h00), .monitor_id(monitor_id), .video_config(),
+    .vblank_irq(vblank_s), .slot_irq(1'b0), .asc_irq(asc_irq), .scsi_irq(1'b0), .scsi_drq(1'b0),
+    .irq_out(pvia_irq), .ram_config(8'h00), .monitor_id(monitor_id), .video_config(pvia_vcfg),
     .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set));
 
   // ------------------------------------------------------------- ASC
@@ -260,6 +300,66 @@ module lcii_machine #(
     .cs(asc_sel), .addr(dev_addr[11:0]), .data_in(dev_wdata), .data_out(asc_rdata),
     .we(dev_strobe && c16_en && !dev_rw), .rd(dev_rw),
     .sample(audio), .irq(asc_irq));
+
+  // ----------------------------------------------------------- Ariel
+  // One register access per CPU cycle (the data port auto-increments):
+  // MacLC's _AS-armed one-shot, re-armed between selects.  A read fires on
+  // the first clock of the select, ready for the V8's capture; a write at
+  // the strobe.  Byte offsets 0-3 map onto its {A1, LDS} register select.
+  wire  [7:0] ariel_index;
+  wire [23:0] ariel_rgb;
+
+  ariel_ramdac ariel (
+    .clk_sys(clk), .clk_pix(clk_pix), .reset(!reset_n),
+    .reg_addr(dev_addr[11:1]), .uds_n(dev_addr[0]), .lds_n(!dev_addr[0]),
+    .data_in(dev_wdata), .data_out(ariel_rdata),
+    .we(!dev_rw), .req(ariel_sel), .mem_latch(dev_rw || (dev_strobe && c16_en)), .cpu_as_n(!ariel_sel),
+    .pixel_index(ariel_index), .rgb_out(ariel_rgb), .ariel_written());
+
+  // ----------------------------------------------------------- video
+  reg         vid_meta = 1'b1, vid_reset = 1'b1;
+  always @(posedge clk_pix) begin
+    vid_meta  <= !reset_n || pix_hold;
+    vid_reset <= vid_meta;
+  end
+
+  always @(posedge clk) begin
+    vbl_meta <= vblank;
+    vblank_s <= vbl_meta;
+  end
+
+  wire [10:0] words_per_line;
+  wire [17:0] vid_raddr, vid_base;
+  wire [15:0] vid_rdata;
+
+  maclc_v8_video video (
+    .clk_sys(clk_pix), .clk8_en_p(1'b0), .pix_ce(1'b1), .reset(vid_reset),
+    .video_mode(pvia_vcfg[2:0]), .monitor_id(monitor_id), .iie_mode(pvia_cfg[0]),
+    .test_bypass_vram(1'b0), .test_pattern_sel(2'b00),
+    .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank),
+    .vga_r(vga_r), .vga_g(vga_g), .vga_b(vga_b), .de(de), .ce_pix(ce_pix),
+    .native_line_start(), .native_frame_start(), .native_width(), .native_height(),
+    .palette_addr(ariel_index), .palette_data(ariel_rgb),
+    .words_per_line(words_per_line), .vram_raddr(vid_raddr), .vram_rdata(vid_rdata),
+    .fetch_base(vid_base));
+
+  // the scanout copy: visible columns only, packed (words_per_line is
+  // quasi-static, set with the depth)
+  wire  [8:0] vram_line = vram_waddr[17:9];
+  wire  [8:0] vram_col  = vram_waddr[8:0];
+  wire [19:0] vram_pack = vram_line * words_per_line + {11'd0, vram_col};
+  wire        vram_vis  = {2'b00, vram_col} < words_per_line;
+
+  vram_ddr3 vram (
+    .clk_sys(clk), .cpu_addr(vram_pack[17:0]), .cpu_din(vram_wdata), .cpu_be(vram_be),
+    .cpu_we(vram_we && vram_vis),
+    .clk_vid(clk_pix), .reset_vid(vid_reset),
+    .vid_base(vid_base), .vid_wpl(words_per_line), .vid_raddr(vid_raddr), .vid_rdata(vid_rdata),
+    .clk_mem(clk_mem),
+    .ddr_address(ddr_address), .ddr_burstcount(ddr_burstcount), .ddr_writedata(ddr_writedata),
+    .ddr_byteenable(ddr_byteenable), .ddr_read(ddr_read), .ddr_write(ddr_write),
+    .ddr_waitrequest(ddr_waitrequest), .ddr_readdatavalid(ddr_readdatavalid), .ddr_readdata(ddr_readdata),
+    .wq_overflow(), .wq_peak());
 
   // ------------------------------------------------------------ SWIM
   // One internal FDHD on /ENBL1; the LC II has no external drive port.
