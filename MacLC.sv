@@ -64,20 +64,20 @@ module emu
 		"O23,Memory,4 MB,2 MB,10 MB;",
 		"-;",
 		"P2,Video;",
-		"P3,Advanced;",
-		"-;",
-		"h0-,Changes pending;",
-		"R0,Apply and reset;",
-
 		"P2OA,Monitor,640x480 VGA,512x384 12-inch;",
 		"P2O78,Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 		"P2OCD,Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
 
+		"P3,Advanced;",
 		"P3SC2,NVR,PRAM image;",
 		"P3R6,Clear PRAM and reset;",
 		"P3R5,Interrupt (NMI);",
 		"P3-;",
 		"P3OE,Swap Alt/Win keys,No,Yes;",
+
+		"-;",
+		"h0-,Changes pending;",
+		"R0,Apply and reset;",
 		"V,v",`BUILD_DATE
 	};
 
