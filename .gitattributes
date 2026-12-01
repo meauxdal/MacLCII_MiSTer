@@ -8,7 +8,7 @@
 #
 # Effect: these files are treated as text and always stored/checked out with LF,
 # regardless of the editor or OS (immune to core.autocrlf).
-/MacLC.sv          text eol=lf
+/MacLCII.sv        text eol=lf
 /sys/sys_top.v     text eol=lf
 /sys/hps_io.sv     text eol=lf
 /sys/osd.v         text eol=lf
@@ -21,9 +21,9 @@
 # to eol=lf makes git normalize the working tree back to LF, so the Windows
 # rewrites become invisible. .qsf/.sdc blobs are already LF (churn-free); .qpf
 # was committed with CRLF and is renormalized to LF in this same commit.
-/MacLCii.qsf       text eol=lf
-/MacLCii.qpf       text eol=lf
-/MacLCii.sdc       text eol=lf
+/MacLCII.qsf       text eol=lf
+/MacLCII.qpf       text eol=lf
+/MacLCII.sdc       text eol=lf
 
 # Sim helper scripts — must stay LF so they run on the macOS/Linux Verilator box
 # (a CRLF shebang/line breaks bash). New files, stored LF, churn-free.

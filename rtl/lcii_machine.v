@@ -34,7 +34,8 @@
 //   The CPU reads and writes VRAM at SDRAM 12 MB; each write is also packed
 //   (line * words_per_line + column, the 1024-byte stride gap dropped) into
 //   the scanout copy in DDR3.  Scanout and Ariel's lookup run on clk_pix;
-//   clk_mem must be 2 x clk from the same PLL at zero phase (vram_ddr3).
+//   clk_mem must be a multiple of clk from the same PLL at zero phase
+//   (vram_ddr3).
 //   VBL goes to the pseudo-VIA, which also holds the depth and the sense
 //   lines.
 //

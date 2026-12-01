@@ -133,66 +133,14 @@ set_output_delay -clock sdram_clk -max  2.0 $SDRAM_OUT
 set_output_delay -clock sdram_clk -min -0.8 $SDRAM_OUT
 
 # ----------------------------------------------------------------------------
-# The 68882's APU (plan 8.9.5): two clk_sys for its datapath.
+# The dot clock (rtl/pll_video, reconfigured per monitor) is asynchronous to
+# every other clock.  sys_top.sdc groups only the main PLL's outputs, so
+# without this the framework's CLK_VIDEO paths are timed against unrelated
+# clocks.  The crossings it covers are safe by construction: Ariel's
+# palette and the framebuffer's line cache are dual-clock M10Ks; the video
+# reset, VBL and the video module's config inputs pass 2FF synchronizers
+# (*_meta); words_per_line into the VRAM write packing is quasi-static,
+# changing only with the depth or the monitor.
 # ----------------------------------------------------------------------------
-# rtl/fpu/se30_fpu_apu.v runs one microinstruction per FPU clock (C16M, two
-# clk_sys, ce = phi1).  Every register it writes - the datapath's, the
-# flags, the operand RAMs' address registers, the temporaries' and the FP
-# file's write ports - changes only at a p1 edge (ce high); abort is held to
-# one.  So a path from one of them to another has two clk_sys, and the
-# datapath needs them: operand RAM -> 67-bit barrel shifter -> ALU ->
-# normalise -> the result's count and flags is about 41 ns at the slow
-# corner (the first synthesis, 8.9.5).  Not in the set: what the p0 edge
-# between writes - the µROM and entry reads, their address register ua,
-# and the abort latch - so the next-address path (p1 flags to the p0 µROM
-# read) stays a one-clk path, as do the BIU's paths into and out of the APU.
-# The standalone compile found no combinational loop in the APU (Quartus
-# 332125), the condition MacLC's kernel credit lacked.
-set fpu_apu  [get_keepers {*|se30_fpu_apu:apu|*}]
-set fpu_p0   [get_keepers {*|se30_fpu_apu:apu|altsyncram:urom_rtl_0|* *|se30_fpu_apu:apu|altsyncram:entry_rtl_0|* *|se30_fpu_apu:apu|ua[*] *|se30_fpu_apu:apu|abort_l}]
-set fpu_apu1 [remove_from_collection $fpu_apu $fpu_p0]
-set_multicycle_path -setup -end 2 -from $fpu_apu1 -to $fpu_apu1
-set_multicycle_path -hold  -end 1 -from $fpu_apu1 -to $fpu_apu1
-
-# The IIcx build's card (SE30_PLAN.md 14.3 item 4, KNOWN ISSUES 24): its dot
-# clock is the main PLL's sixth output, 30.2153 MHz = the 846.0288 MHz VCO
-# / 28 against clk_sys's / 27.  Related clocks to STA - they meet every 756
-# VCO cycles and their edges come within one VCO period (1.18 ns) - so
-# timed as such every crossing would be an impossible path.  In the design
-# they are unrelated, and every crossing is built for that: the VRAM and
-# CLUT are dual-clock block RAMs, the depth and base are written only after
-# WaitVBL and taken once a frame, the frame toggle and the blanking level
-# cross through two flip-flops.  (Until 2026-10-23 the dot clock was a PLL
-# of its own, rtl/pll_vid, exact at 30.24 MHz from clk_mem; the HDMI clock
-# switch's placement rules ended that - KNOWN ISSUES 24.)
-#
-# It is CLK_VIDEO too, so the framework's video side - ascal's input, the
-# OSD, hps_io's video_calc, the VGA and HDMI outputs - runs on it and
-# crosses into the HPS 100 MHz clock, the HPS SPI clock and the 50 MHz pins
-# exactly as clk_sys does in the SE/30 build.  sys_top.sdc cuts those
-# crossings for clk_sys by its exclusive groups, which name the core's main
-# PLL only; so the card's clock is declared asynchronous to EVERY other clock
-# here (a single group is asynchronous to all clocks outside it).
-#
-# The five compiles of 2026-10-09 that stalled in the fitter had it grouped
-# against the main, HDMI and audio PLLs alone: clk_pix -> h2f_user0_clk (21
-# paths, hdmi_out_vs -> video_calc) was then timed as a related pair with a
-# 0.001 ns setup relationship and -16.7 ns of slack before placement - a
-# requirement the timing-driven placer and router can never meet and, under
-# High Performance Effort, never stop trying to (the post-map TimeQuest run
-# of 2026-10-10, plan 14.3).  The SE/30 build has no such clock and skips this.
-# (The iici branch's SE30_KCLK test build puts the kernel's clk_k, 25 MHz,
-# on the same output: a related clock, timed as such - told apart from the
-# card's 30.2 MHz by its period.)
-set pix_c [get_clocks -nowarn {emu|pll|pll_inst|altera_pll_i|general[5].gpll~PLL_OUTPUT_COUNTER|divclk}]
-if {[get_collection_size $pix_c] > 0 && [get_clock_info -period $pix_c] < 35.0} {
-  set_clock_groups -asynchronous -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[5].gpll~PLL_OUTPUT_COUNTER|divclk}]
-}
-# SE30_KCLK: the SDRAM controller's request bundle then starts at the CPU
-# wrapper's bus registers on clk_k (tg68k.v kb_*, SE30_PLAN.md STAGE 1 DESIGN
-# item 7), which move at a clk_sys edge too - the xs_* registers' second-edge
-# credit (above, clk_sys -> clk_mem) is theirs as well.
-if {[get_collection_size $pix_c] > 0 && [get_clock_info -period $pix_c] >= 35.0} {
-  set_multicycle_path -setup -end 2 -from $pix_c -to [get_keepers {*|se30_sdram:sdram|xs_*}]
-  set_multicycle_path -hold  -end 1 -from $pix_c -to [get_keepers {*|se30_sdram:sdram|xs_*}]
-}
+set_clock_groups -asynchronous -group [get_clocks {emu|pllv|*|divclk}]
+set_false_path -to [get_keepers {*vmode_meta* *monid_meta* *iie_meta* *vid_meta* *vbl_meta*}]
