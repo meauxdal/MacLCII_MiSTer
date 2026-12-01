@@ -167,13 +167,13 @@ localparam CONF_STR = {
 	"MACSE30;;",
 `endif
 	"-;",
-	"S0,DSKIMG,Mount Internal Floppy;",
+	"S0,DSKIM*DC*,Mount Internal Floppy;",
 `ifdef SE30_EXT_DRIVE
 	"S1,DSKIMG,Mount External Floppy;",
 `endif
 	"-;",
-	"SC2,IMGVHD,Mount SCSI-0;",
-	"SC3,IMGVHD,Mount SCSI-1;",
+	"SC2,HDAIMGVHD,Mount SCSI-0;",
+	"SC3,HDAIMGVHD,Mount SCSI-1;",
 `ifndef SE30_NO_CDROM
 	"SC4,ISOTO*,Mount CD-ROM;",
 `endif
@@ -190,8 +190,10 @@ localparam CONF_STR = {
 	"O[5],Power switch,Normal,Locked on;",
 `endif
 	"-;",
-	"R[0],Reset & Apply Memory;",
-	"R[3],Wipe PRAM (erases settings!);",
+	"R[3],Clear PRAM and reset;",
+	"-;",
+	"R[0],Apply and reset;",
+
 	"v,0;",
 	"V,v",`BUILD_DATE
 };
