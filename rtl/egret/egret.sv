@@ -209,7 +209,6 @@ reg [31:0] cycle_total;  // Total cycles for timer counter
 // Timer prescaler based on PLL setting
 reg [15:0] timer_prescale;
 reg [15:0] timer_prescale_max;
-reg [15:0] pll_lock_counter;
 
 // Timer hardware logic is merged into the port/register write block below
 // to avoid multiple drivers on pll_ctrl, timer_ctrl, onesec_ctrl
@@ -297,17 +296,8 @@ end
 // Bit 2 (I): Keyboard power switch
 // Bit 1-0: PSU control
 
-// Port A input - bit 5 is system type (1 = Mac LC)
-wire [7:0] pa_external = {
-    1'b1,                   // Bit 7: tied high
-    adb_data_in,            // Bit 6: ADB data in
-    1'b1,                   // Bit 5: System type (1 = Mac LC)
-    1'b1,                   // Bit 4: tied high
-    1'b1,                   // Bit 3: tied high
-    1'b1,                   // Bit 2: tied high
-    1'b1,                   // Bit 1: tied high
-    1'b1                    // Bit 0: tied high
-};
+// Port A input: only ADB (bit 6) is driven
+wire [7:0] pa_external = {1'b0, adb_data_in, 6'b0};   // MAME maclc2: Egret does not control power
 
 wire [7:0] pa_in = port_test_done ?
     ((pa_latch & pa_ddr) | (pa_external & ~pa_ddr)) :
@@ -643,15 +633,8 @@ always @(posedge clk) begin
         cycle_total <= 32'h0;
         timer_prescale <= 16'h0;
         timer_prescale_max <= 16'd1024;
-        pll_lock_counter <= 16'h0;
     end else if (cen) begin
         // --- Timer hardware (runs every cen tick) ---
-        // PLL lock after 500 cycles
-        if (pll_lock_counter < 16'd500) begin
-            pll_lock_counter <= pll_lock_counter + 1;
-        end else begin
-            pll_ctrl[6] <= 1'b1;  // Set LOCK bit
-        end
         // Total cycle counter for timer
         cycle_total <= cycle_total + 1;
         // Prescaled timer tick

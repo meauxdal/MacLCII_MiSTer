@@ -12,7 +12,7 @@
 //   mem_start is ECS with a RAM, VRAM or ROM address.
 //
 // VIA1 (MAME v8.cpp)
-//   PA reads $D4 where undriven (PA0 low: no FPU); PA5 is HDSEL; PA7 is the
+//   PA reads $D5 where undriven (PA0 high: diagnostic mode off); PA5 is HDSEL; PA7 is the
 //   SCC's /W//REQ.  PB3 is Egret's transceiver session, PB4-PB5 its
 //   handshake outputs, CB1/CB2 its shift clock and data.  CA1 is the V8's
 //   60.15 Hz tick.
@@ -227,7 +227,7 @@ module lcii_machine #(
   wire        via_reset_n = reset_n && reset_out_n;
   wire  [7:0] via1_rdata, swim_rdata, scsi_rdata, scc_rdata, pvia_rdata, asc_rdata, ariel_rdata;
   wire  [7:0] via1_pa_out, via1_pa_oe, via1_pb_out, via1_pb_oe;
-  wire  [7:0] via1_pa_ext = {scc_w_req_n, 7'h54};
+  wire  [7:0] via1_pa_ext = {scc_w_req_n, 7'h55};
   wire        via1_cb2_out, via1_cb2_oe;
   wire        egret_treq, egret_cb1, egret_cb2, egret_cb2_oe;
   wire  [7:0] via1_pb_ext = 8'h08;                   // PB3: Egret's session (open drain), pulled up

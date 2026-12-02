@@ -1,0 +1,154 @@
+// tb_lcii.sv - lcii_machine running the LC II ROM, for comparison against
+// MAME's maclc2 (sim/system/run.sh).
+//
+// Memory is a behavioral model of sdram.v's CPU port: cpu_ack is a level
+// raised two clocks into cpu_req and held until cpu_req drops; a write
+// lands on the rising acknowledge.  The DDR3 port answers every read with
+// zeros at once.  Egret's ROM is loaded from rtl/egret, so run from the
+// repo root.
+//
+// Plusargs
+//   +ROM=<file>     512 KB LC II ROM (default releases/boot0.rom)
+//   +MS=<n>         simulated milliseconds (default 50)
+//   +TRACE=<file>   one line per instruction: its address, as MAME's trace
+//   +ETRACE=<file>  the same for Egret's HC05
+//   +SIMM=<n>       simm_size (default 0: 2 MB on board, no SIMM)
+
+`timescale 1ns/1ps
+
+module tb_lcii;
+  // clk_sys 31.3344 MHz; clk_mem 3x, in phase; the dot clock 25.175 MHz
+  reg clk = 0, clk_mem = 0, clk_pix = 0;
+  always #(31.914/2) clk = !clk;
+  initial forever begin
+    #(31.914/6) clk_mem = 1;
+    #(31.914/6) clk_mem = 0;
+  end
+  always #(39.722/2) clk_pix = !clk_pix;
+
+  reg phi = 0;
+  always @(posedge clk) phi <= !phi;
+
+  reg reset_n = 0;
+
+  wire        mem_start, mem_req, mem_we;
+  wire [24:0] mem_addr;
+  wire  [3:0] mem_be;
+  wire [31:0] mem_wdata;
+  reg  [31:0] mem_rdata = 0;
+  reg         mem_ack = 0;
+
+  wire [28:0] ddr_address;
+  wire  [7:0] ddr_burstcount;
+  wire        ddr_read, ddr_write;
+  reg         ddr_rvalid = 0;
+  reg   [7:0] ddr_left = 0;
+
+  reg   [1:0] simm_size = 0;
+
+  lcii_machine #(.CDROM_EN(0)) m (
+    .clk(clk), .clk_k(1'b0), .phi1(!phi), .phi2(phi), .reset_n(reset_n), .simm_size(simm_size),
+    .mem_start(mem_start), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
+    .mem_be(mem_be), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+    .nmi_n(1'b1), .pace_en(1'b1), .monitor_id(4'h6),
+    .ps2_key(11'd0), .ps2_mouse(25'd0), .osd_chord(3'b000), .capslock(), .timestamp(33'd0),
+    .pram_h_we(1'b0), .pram_h_addr(8'd0), .pram_h_wdata(8'd0), .pram_h_raddr(8'd0),
+    .pram_h_rdata(), .pram_wr(),
+    .disk_in(1'b0), .disk_eject(), .disk_cyl(), .trk_cyl(7'd0), .trk_valid(1'b0),
+    .trk_addr(), .trk_side(), .trk_bit(1'b0),
+    .disk_wprot(1'b1), .disk_hd(1'b0), .trk_we(), .trk_wbit(), .trk_cells(),
+    .arc_done(), .arc_side(), .arc_start(), .arc_end(), .arc_whole(),
+    .scsi_img_mounted(3'b000), .scsi_img_blocks(32'd0),
+    .scsi_io_lba(), .scsi_io_rd(), .scsi_io_wr(), .scsi_io_blk_cnt(),
+    .scsi_io_ack(3'b000), .scsi_sd_buff_addr(13'd0), .scsi_sd_buff_dout(16'd0), .scsi_sd_buff_din(),
+    .scsi_sd_buff_wr(1'b0),
+    .scc_port_in(6'b110_110), .scc_port_out(),
+    .dbg_addr(), .dbg_fc(), .dbg_as_n(), .dbg_berr(), .dbg_halted(),
+    .audio(), .reset_out_n(), .dbg_regs(),
+    .clk_pix(clk_pix), .pix_hold(1'b0),
+    .hsync(), .vsync(), .hblank(), .vblank(), .de(), .ce_pix(),
+    .vga_r(), .vga_g(), .vga_b(),
+    .clk_mem(clk_mem),
+    .ddr_address(ddr_address), .ddr_burstcount(ddr_burstcount), .ddr_writedata(),
+    .ddr_byteenable(), .ddr_read(ddr_read), .ddr_write(ddr_write),
+    .ddr_waitrequest(1'b0), .ddr_readdatavalid(ddr_rvalid), .ddr_readdata(64'd0)
+  );
+
+  // SDRAM: 32 MB as longwords; the ROM at 24 MB
+  reg [31:0] ram [0:(1<<23)-1];
+  reg  [1:0] req_n = 0;
+  always @(posedge clk) begin
+    req_n <= mem_req ? (req_n == 2'd3 ? 2'd3 : req_n + 2'd1) : 2'd0;
+    if (!mem_req) mem_ack <= 0;
+    else if (req_n >= 2'd1 && !mem_ack) begin
+      mem_ack <= 1;
+      if (mem_we) begin
+        if (mem_be[3]) ram[mem_addr[22:0]][31:24] <= mem_wdata[31:24];
+        if (mem_be[2]) ram[mem_addr[22:0]][23:16] <= mem_wdata[23:16];
+        if (mem_be[1]) ram[mem_addr[22:0]][15:8]  <= mem_wdata[15:8];
+        if (mem_be[0]) ram[mem_addr[22:0]][7:0]   <= mem_wdata[7:0];
+      end else mem_rdata <= ram[mem_addr[22:0]];
+    end
+  end
+
+  // DDR3: reads return zeros, one beat a clock
+  always @(posedge clk_mem) begin
+    ddr_rvalid <= 0;
+    if (ddr_left != 0) begin ddr_rvalid <= 1; ddr_left <= ddr_left - 8'd1; end
+    else if (ddr_read) ddr_left <= ddr_burstcount;
+  end
+
+  // Instruction trace: the kernel's opcode_pc at each decode
+  integer tf = 0;
+  wire        k_dec  = m.cpu.kernel.decodeopc;
+  wire        k_ena  = m.cpu.kernel.clkena_in;
+  wire [31:0] k_opc  = m.cpu.kernel.opcode_pc;
+  longint     n_insn = 0;
+  always @(posedge clk) if (reset_n) begin
+    if (k_ena && k_dec) begin
+      n_insn <= n_insn + 1;
+      if (tf != 0) $fdisplay(tf, "%08X", k_opc);
+    end
+  end
+
+  // Bus errors, as they're signalled
+  reg berr_q = 0;
+  always @(posedge clk) begin
+    berr_q <= m.dbg_berr;
+    if (m.dbg_berr && !berr_q)
+      $display("%0t ns: bus error at %08X fc %0d, insn %08X", $time / 1000, m.dbg_addr, m.dbg_fc, k_opc);
+  end
+
+  // Egret trace: the HC05's PC at each opcode fetch
+  integer ef = 0;
+  always @(posedge clk)
+    if (ef != 0 && m.egret.cen && m.egret.u_cpu.mainFSM == 4'h2) $fdisplay(ef, "%04X", m.egret.u_cpu.regPC);
+
+  string  rom_file, trace_file;
+  integer ms, fd, i, b0, b1, b2, b3;
+  initial begin
+    if (!$value$plusargs("ROM=%s", rom_file)) rom_file = "releases/boot0.rom";
+    if (!$value$plusargs("MS=%d", ms)) ms = 50;
+    if (!$value$plusargs("SIMM=%d", simm_size)) simm_size = 0;
+    if ($value$plusargs("TRACE=%s", trace_file)) tf = $fopen(trace_file, "w");
+    if ($value$plusargs("ETRACE=%s", trace_file)) ef = $fopen(trace_file, "w");
+    for (i = 0; i < (1<<23); i = i + 1) ram[i] = 32'd0;
+    fd = $fopen(rom_file, "rb");
+    if (fd == 0) begin $display("no ROM: %s", rom_file); $finish; end
+    for (i = 0; i < 'h20000; i = i + 1) begin
+      b0 = $fgetc(fd); b1 = $fgetc(fd); b2 = $fgetc(fd); b3 = $fgetc(fd);
+      ram['h600000 + i] = {b0[7:0], b1[7:0], b2[7:0], b3[7:0]};
+    end
+    $fclose(fd);
+    $display("ROM %s: %08X", rom_file, ram['h600000]);
+    #2000 reset_n = 1;
+    repeat (ms) begin
+      #1000000;
+      $display("%0d ms: %0d instructions, pc %08X; egret reset %b port C %02X pc %04X; cpu reset_n %b",
+               $time / 1000000, n_insn, k_opc, m.egret_reset_680x0, m.egret.dbg_pc_out,
+               m.egret.u_cpu.regPC, m.cpu_reset_n);
+    end
+    if (tf != 0) $fclose(tf);
+    $finish;
+  end
+endmodule
