@@ -9,10 +9,10 @@
 //
 // Plusargs
 //   +ROM=<file>     512 KB LC II ROM (default releases/boot0.rom)
-//   +MS=<n>         simulated milliseconds (default 50)
+//   +MS=<n>         simulated milliseconds (default 85, past Egret reset)
 //   +TRACE=<file>   one line per instruction: its address, as MAME's trace
 //   +ETRACE=<file>  the same for Egret's HC05
-//   +SIMM=<n>       simm_size (default 0: 2 MB on board, no SIMM)
+//   +SIMM=<n>       simm_size (default 0: 4 MB on board, no SIMM)
 
 `timescale 1ns/1ps
 
@@ -128,7 +128,7 @@ module tb_lcii;
   integer ms, fd, i, b0, b1, b2, b3;
   initial begin
     if (!$value$plusargs("ROM=%s", rom_file)) rom_file = "releases/boot0.rom";
-    if (!$value$plusargs("MS=%d", ms)) ms = 50;
+    if (!$value$plusargs("MS=%d", ms)) ms = 85;
     if (!$value$plusargs("SIMM=%d", simm_size)) simm_size = 0;
     if ($value$plusargs("TRACE=%s", trace_file)) tf = $fopen(trace_file, "w");
     if ($value$plusargs("ETRACE=%s", trace_file)) ef = $fopen(trace_file, "w");
