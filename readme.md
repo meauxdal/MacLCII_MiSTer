@@ -40,10 +40,19 @@ From the repository root in WSL with GHDL and Verilator 5 installed:
 bash sim/system/run.sh +MS=85 +ROM=releases/boot0.rom +TRACE=sim/system/obj/lcii-smoke.tr
 ```
 
-The bench models memory responses and runs without mounted storage. With the
-stock ROM and default RAM configuration, this run should capture Egret
+The bench models memory responses and runs without mounted storage by default.
+With the stock ROM and default RAM configuration, this run should capture Egret
 releasing the 68030 from reset around 70 simulated milliseconds and the CPU
 executing ROM code. It does not exercise the MiSTer PLLs or prove an OS boot.
+
+Pass a raw disk image with `+SCSI` to mount it read-only at SCSI ID 0.
+This run checks the bytes of the first requested sector on the SCSI bus
+and waits for GOOD status and COMMAND COMPLETE. It exits with failure if
+the simulated time limit expires before the read completes.
+
+```bash
+timeout 52m bash sim/system/run.sh +MS=11500 +SCSI=/path/to/disk.hda
+```
 
 ## Credits
 
