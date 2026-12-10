@@ -841,6 +841,9 @@ architecture logic of TG68KdotC_Kernel is
 	signal hold_valid			: std_logic;
 	signal hold_addr			: std_logic_vector(31 downto 2);
 	signal hold_data			: std_logic_vector(31 downto 0);
+	signal tc_prefetch_hit		: std_logic;
+	signal tc_enable_write		: std_logic;
+	signal jmp_an_fallthrough	: std_logic;
 	signal addr_xlat			: std_logic_vector(31 downto 0);
 	signal oddout				: std_logic;
 	signal set_oddout			: std_logic;
@@ -1516,6 +1519,15 @@ BEGIN
   pmmu_src_data   <= data_read when (micro_state = pmove_mem_to_mmu_hi or micro_state = pmove_mem_to_mmu_lo) else
                      pmmu_dn_data;
 
+  tc_enable_write <= '1' when pmmu_reg_we_d = '1' and pmmu_reg_sel_int = "10000" and
+                              pmmu_tc_en = '0' and pmmu_src_data(31) = '1' else '0';
+  -- JMP (An) has no extension word. The decode cycle redirects the stream,
+  -- so its sequential fetch must neither start a table walk nor reach the bus.
+  -- Use registered decode state to keep the bus gates independent of its ack.
+  jmp_an_fallthrough <= '1' when pmmu_tc_en = '1' and state = "00" and
+                                 micro_state = idle and decodeOPC = '1' and
+                                 opcode(15 downto 3) = "0100111011010" else '0';
+
   -- Drive PMMU request metadata
   -- Suppress pmmu_req for odd instruction fetches, because vector 3 must win
   -- before the MMU or external bus sees the cycle.
@@ -1530,6 +1542,8 @@ BEGIN
   -- state="00" cycles cannot starve the stacking sequence.
   pmmu_req      <= '1' when (state /= "01" and pmmu_tc_en = '1'
                              and restart_squash = '0'
+                             and not (state = "00" and tc_prefetch_hit = '1')
+                             and jmp_an_fallthrough = '0'
                              and not (state = "00" and soft_pc_dead = '1')
                              and not (state = "00" and TG68_PC(0) = '1')
                              and not (state = "00" and berr_stack_fetch_squash = '1')
@@ -2002,17 +2016,25 @@ ALU: TG68K_ALU
 	                                     (interrupt = '1' AND (trap_berr = '1' OR trap_mmu_berr = '1'))
 	                           ELSE '0';
 	busstate_raw <= "01" WHEN (state="00" AND TG68_PC(0)='1') OR pmmu_busy='1' OR restart_squash='1' OR
+	                          jmp_an_fallthrough='1' OR
 	                          (state="00" AND soft_pc_dead='1')
 	                      OR (state="00" AND berr_stack_fetch_squash='1') ELSE state;
 	busstate <= "01" WHEN fetch_hit='1' ELSE busstate_raw;	-- a held word needs no bus cycle
 	clkena_core <= clkena_in AND fetch_ok;
 
 	g_fetch16: IF DATA_WIDTH /= 32 GENERATE
+		tc_prefetch_hit <= '0';
 		fetch_hit <= '0'; fetch_bus <= '0'; fetch_ok <= '1';
 		fetch_word <= (OTHERS => '0'); fetch_a10 <= "00";
 	END GENERATE;
 	g_fetch32: IF DATA_WIDTH = 32 GENERATE
-		fetch_hit <= '1' WHEN busstate_raw = "00" AND hold_valid = '1' AND hold_addr = addr(31 downto 2) ELSE '0';
+		signal hold_match : std_logic;
+		signal hold_across_tc : std_logic;
+	BEGIN
+		hold_match <= '1' WHEN hold_valid = '1' AND hold_addr = addr(31 downto 2) ELSE '0';
+		-- The PMMU request must see this match before it can assert busy.
+		tc_prefetch_hit <= hold_match AND hold_across_tc;
+		fetch_hit <= '1' WHEN busstate_raw = "00" AND hold_match = '1' ELSE '0';
 		fetch_bus <= '1' WHEN busstate_raw = "00" AND fetch_hit = '0' ELSE '0';
 		fetch_a10 <= "00" WHEN fetch_done = 0 ELSE "01" WHEN fetch_done = 1 ELSE "10" WHEN fetch_done = 2 ELSE "11";
 		-- the port's room and first lane at the long's next byte (as port_room)
@@ -2058,7 +2080,12 @@ ALU: TG68K_ALU
 				IF Reset = '1' THEN
 					hold_valid <= '0'; fetch_done <= 0; fetch_buf <= (OTHERS => '0');
 					hold_addr <= (OTHERS => '0'); hold_data <= (OTHERS => '0');
+					hold_across_tc <= '0';
 				ELSIF clkena_in = '1' THEN
+					IF hold_across_tc = '1' AND clkena_lw = '1' THEN
+						hold_across_tc <= '0';
+						hold_valid <= '0';
+					END IF;
 					IF fetch_bus = '1' AND beat_valid = '1' THEN
 						IF fetch_done + fetch_n >= 4 THEN
 							fetch_done <= 0;
@@ -2073,6 +2100,16 @@ ALU: TG68K_ALU
 					-- register is not snooped either; this is the cheap safe side)
 					IF state = "11" AND addr(31 downto 2) = hold_addr THEN
 						hold_valid <= '0';
+					END IF;
+					-- Keep only the next instruction word already loaded in the
+					-- untranslated stream. Do not reuse its longword after it
+					-- has been consumed under the new translation context.
+					IF tc_enable_write = '1' THEN
+						IF hold_valid = '1' AND hold_addr = TG68_PC(31 downto 2) THEN
+							hold_across_tc <= '1';
+						ELSE
+							hold_valid <= '0';
+						END IF;
 					END IF;
 				END IF;
 			END IF;
