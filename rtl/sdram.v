@@ -52,13 +52,8 @@
 //             the chip's rising edges are 6.38 ns after ours plus the
 //             clock's delay to the pin; the phase balances the setup and
 //             hold of our outputs at the chip (about 2.4 ns each)
-//   clk_capa  clk - 0.266 ns: read-data capture A, for slow silicon
-//   clk_capb  clk - 2.261 ns: read-data capture B, for fast silicon
-//   (The IIcx build's PLL runs its VCO at 846.0288 MHz for the card's dot
-//   clock - KNOWN ISSUES 24 - so there the three phases are re-quantised
-//   to that VCO's 147.7 ps step: +1.034, -0.296 and -2.219 ns.  rtl/pll.)
-//   clk_cap   the capture register's clock: A or B, chosen by cap_sel
-//             through a clock control block
+//   clk_cap   the capture register's clock: phase A (clk - 0.266 ns)
+//             or B (clk - 2.261 ns), selected during SDRAM training
 //   Why two captures: a read word is at our pin for about 6.6 ns, and
 //   where a fixed capture edge lands in that eye moves 3.9 ns between the
 //   slow and fast timing corners (the chip clock's path out and the data's
@@ -275,8 +270,8 @@ module sdram #(
 ) (
   input             clk,               // 94.0032 MHz, 3 x clk_sys
   input             clk_sdc,           // clk + 1.064 ns: the chip's clock, inverted at the pin
-  input             clk_capa,          // clk - 0.266 ns: read-data capture A
-  input             clk_capb,          // clk - 2.261 ns: read-data capture B
+  input             clk_cap,           // capture clock from the SDRAM PLL
+  input             cap_ready,         // clk_cap has the requested phase (clk domain)
   input             phi,               // the top's clk_sys toggle: where the clk_sys edges are
   input             reset_n,
   output            ready,
@@ -406,28 +401,8 @@ module sdram #(
     if (!reset_n) begin dq_out <= 0; dq_oe <= 0; end
     else begin dq_out <= dq_pre; dq_oe <= oe_pre; end
 
-  // The read capture: one register in the I/O cell, on capture A or B as
-  // cap_sel says (the header).  The clock control block is the Cyclone V
-  // global clock network's own select; PLL outputs must feed its inputs
-  // 2 and 3 (Quartus 15836; 0 and 1 are for clock pins), so the select is
-  // {1, cap_sel}.  Switching it is not glitch-free, which is harmless: it
-  // switches only during the training, with sixteen clocks of settling
-  // before the next read, and nothing reads the capture in between.
-  // Then the chain into the clk domain (the timeline): dq_w a full period
-  // on the capture clock, dq_m on clk's falling edge.
-  wire clk_cap;
-`ifdef SIMULATION
-  assign clk_cap = cap_sel ? clk_capb : clk_capa;
-`else
-  altclkctrl #(
-    .clock_type("Global Clock"), .intended_device_family("Cyclone V"),
-    .ena_register_mode("falling edge"), .implement_in_les("OFF"),
-    .number_of_clocks(4), .use_glitch_free_switch_over_implementation("OFF"),
-    .width_clkselect(2), .lpm_type("altclkctrl")
-  ) cap_clkctrl (
-    .inclk({clk_capb, clk_capa, 2'b00}), .clkselect({1'b1, cap_sel}), .ena(1'b1), .outclk(clk_cap)
-  );
-`endif
+  // dq_q is the packed I/O register. The PLL changes clk_cap only during
+  // training, between transactions. dq_m crosses back on clk's falling edge.
   reg [15:0] dq_q, dq_w, dq_m;
   always @(posedge clk_cap) begin dq_q <= sd_dq; dq_w <= dq_q; end
   always @(negedge clk) dq_m <= dq_w;
@@ -627,7 +602,7 @@ module sdram #(
               cmd <= CMD_LOAD_MODE; sd_addr <= MODE; sd_ba <= 0; init_step <= 11; init_cnt <= 0;
               c1_dup <= 1; c1_cmd <= CMD_LOAD_MODE[2:0]; c1_addr <= MODE;
             end
-            4'd11: if (init_cnt == 15'd2) begin
+            4'd11: if (init_cnt >= 15'd2 && cap_ready) begin
               state <= S_TRAIN; tr_step <= 0; tr_pass <= 0; tr_c1 <= 0; tr_n <= 0; tr_good <= 0; seq_n = 0; cap_sel <= 0;
             end
             default: if (init_cnt == 15'd8) begin
@@ -683,10 +658,12 @@ module sdram #(
                 tr_n <= 0; tr_good <= 0;
               end
               if (seq == 4'd15) begin
-                seq_n = 0;
-                if (tr_c1) begin state <= S_IDLE; ref_cnt <= 0; ref_due <= 0; ref_early <= 0; ref_force <= 0; busy <= 0; end
-                else if (!tr_pass) begin tr_pass <= 1; tr_step <= 1; end
-                else begin tr_c1 <= 1; tr_step <= 0; end            // the second chip: write its pair, then read
+                if (cap_ready) begin
+                  seq_n = 0;
+                  if (tr_c1) begin state <= S_IDLE; ref_cnt <= 0; ref_due <= 0; ref_early <= 0; ref_force <= 0; busy <= 0; end
+                  else if (!tr_pass) begin tr_pass <= 1; tr_step <= 1; end
+                  else begin tr_c1 <= 1; tr_step <= 0; end          // the second chip: write its pair, then read
+                end else seq_n = seq;
               end
             end
           endcase

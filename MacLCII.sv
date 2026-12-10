@@ -206,21 +206,31 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(1), .VDNUM(7)) hps_io
 ///////////////////////   CLOCKS   ///////////////////////////////
 // rtl/pll: clk_sys is 2 x C16M = 31.3344 MHz; clk_mem is 3 x clk_sys for the
 // SDRAM, phase-locked, and also clocks the framebuffer's DDR3 port;
-// clk_sdc, clk_capa and clk_capb are clk_mem shifted for the SDRAM chip's
-// clock and the two read-data captures (rtl/sdram.v's header).  phi1
+// clk_sdc drives the SDRAM clock. Training adjusts clk_cap between the
+// two read capture phases (rtl/sdram.v). phi1
 // and phi2 mark C16M's edges, one clk_sys each, alternating.
 
-wire clk_sys, clk_mem, clk_sdc, clk_capa, clk_capb, pll_locked;
+wire clk_sys, clk_mem, clk_sdc, clk_cap, pll_locked;
+wire capture_select_b, capture_ready;
+wire [63:0] memory_cfg_to, memory_cfg_from;
+reg memory_pll_reset = 1'b1;
+always @(posedge CLK_50M) memory_pll_reset <= 1'b0;
 pll pll
 (
 	.refclk(CLK_50M),
-	.rst(0),
+	.rst(memory_pll_reset),
 	.outclk_0(clk_sys),
 	.outclk_1(clk_mem),
 	.outclk_2(clk_sdc),
-	.outclk_3(clk_capa),
-	.outclk_4(clk_capb),
-	.locked(pll_locked)
+	.outclk_3(clk_cap),
+	.locked(pll_locked),
+	.reconfig_to_pll(memory_cfg_to), .reconfig_from_pll(memory_cfg_from)
+);
+
+sdram_capture_phase capture_phase (
+	.refclk(CLK_50M), .reset(memory_pll_reset), .clk_mem(clk_mem),
+	.select_b(capture_select_b), .ready(capture_ready),
+	.reconfig_to_pll(memory_cfg_to), .reconfig_from_pll(memory_cfg_from)
 );
 
 reg phi = 0;
@@ -506,8 +516,8 @@ wire [31:0] mem_wdata, mem_rdata;
 
 sdram sdram
 (
-	.clk(clk_mem), .clk_sdc(clk_sdc), .clk_capa(clk_capa), .clk_capb(clk_capb), .phi(phi), .reset_n(pll_locked),
-	.ready(sdram_ready), .cap_sel(), .cap_ok(), .cap_fail_a(), .cap_fail_b(),
+	.clk(clk_mem), .clk_sdc(clk_sdc), .clk_cap(clk_cap), .cap_ready(capture_ready), .phi(phi), .reset_n(pll_locked),
+	.ready(sdram_ready), .cap_sel(capture_select_b), .cap_ok(), .cap_fail_a(), .cap_fail_b(),
 	.c1_ok(), .c1_fail(),
 	.cpu_start(mem_start), .cpu_req(mem_req), .cpu_we(mem_we), .cpu_addr(mem_addr),
 	.cpu_be(mem_be), .cpu_wdata(mem_wdata), .cpu_rdata(mem_rdata), .cpu_ack(mem_ack),

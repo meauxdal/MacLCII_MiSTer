@@ -3,15 +3,15 @@
 The LC II core uses Daniel Baum's SE/30 core as its starting point. It pairs
 the 68030-compatible TG68K core with LC-family hardware from the Mac LC core,
 including the V8 gate array, Ariel video DAC, and Egret system controller.
-The LC II is the first build target. The longer-term plan is to build the LC
-and LC II from this repository with separate Quartus projects.
+The LC II is the first build target. The goal is to build both the LC and
+LC II from this repository with separate Quartus projects and carry forward
+the Apple IIe Card from the Mac LC project.
 
 ## Bring-up status
 
-The system testbench runs the LC II ROM. Boot to the desktop and operation
-on MiSTer are still unverified for this port. The last saved Quartus fitter
-report for the port shows a placement conflict between the memory and video
-PLLs.
+The stock LC II ROM passes the startup chime in the system testbench.
+Boot to the desktop and operation on MiSTer are still unverified for this
+port.
 
 ## Configuration
 

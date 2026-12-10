@@ -1,12 +1,21 @@
 derive_pll_clocks
+
+# C3 powers up at phase B. Training can move it 15 VCO phase steps
+# forward to A. Use the same divider and source as the derived C3 clock
+# so both phases are analyzed on the same routed clock tree.
+set capture_b {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}
+create_generated_clock -add -name sdram_capture_a -divide_by 10 -phase 351.0 \
+  -source [get_pins {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|vco0ph[0]}] \
+  [get_pins $capture_b]
+set_clock_groups -exclusive -group [get_clocks {sdram_capture_a}] -group [get_clocks $capture_b]
 derive_clock_uncertainty
 
 # core specific constraints (SE30_PLAN.md 3.2)
 #
 # clk_sys (31.3344 MHz, 2 x C16M), clk_mem (94.0032 MHz, 3 x clk_sys) and
-# clk_mem's two phase-shifted copies clk_sdc (+2.128 ns, the SDRAM chip's
-# clock) and clk_capa (+3.058 ns, read-data capture A) are the four outputs
-# of the one PLL in rtl/pll, so derive_pll_clocks makes them related clocks
+# its phase-shifted copies clk_sdc (+1.064 ns, the SDRAM clock) and
+# clk_cap (read-data capture) are the four outputs of the same PLL.
+# The generated clocks keep these related
 # and STA times every path between them exactly.  Nothing is relaxed across
 # those boundaries: MacLC's Phase C history (its MacLC.sdc) is a multicycle
 # credit there that hid a 6.7 ns violation and corrupted memory.
@@ -68,9 +77,8 @@ set_input_delay  -clock sdram_clk -max 6.5 [get_ports {SDRAM_DQ[*]}]
 set_input_delay  -clock sdram_clk -min 2.5 [get_ports {SDRAM_DQ[*]}]
 
 # The read-data capture (plan 3.8 item 18, 4.11 item 8).  rtl/sdram.v
-# captures read data in ONE I/O-cell register, dq_q, whose clock a clock
-# control block selects at power-up between capture A (clk_capa, 0.266 ns
-# before clk_mem's edge) and capture B (clk_capb, 2.261 ns before), by a
+# captures read data in one I/O-cell register per bit. Training selects
+# phase A (0.266 ns before clk_mem's edge) or B (2.261 ns before) by a
 # training read.  Why: a word is at the pin for about 6.6 ns, and the
 # point in that eye at which a fixed edge lands moves 3.9 ns between the
 # slow and fast timing corners, leaving less than a nanosecond in which
@@ -114,9 +122,7 @@ if {[info exists ::sdram_time_capture]} {
 # dq_w on A: a 2 ns relationship on a 6 ns path).  Exclusive groups cut
 # exactly those; a clock in no group (sdram_clk, clk_mem) stays related to
 # both, so the capture and the dq_w -> dq_m crossing are still timed.
-set_clock_groups -exclusive \
-  -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}] \
-  -group [get_clocks {emu|pll|pll_inst|altera_pll_i|general[4].gpll~PLL_OUTPUT_COUNTER|divclk}]
+set_false_path -to [get_keepers {*|capture_phase|select_meta *|capture_phase|phase_meta *|capture_phase|stable_meta}]
 
 # From dq_q onward (rtl/sdram.v's timeline) every path is an ordinary
 # single-cycle one and takes no credit: dq_q -> dq_w on the capture clock
