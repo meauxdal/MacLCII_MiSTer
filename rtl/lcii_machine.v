@@ -387,8 +387,8 @@ module lcii_machine #(
     .dbg());
 
   // ------------------------------------------------------------ SCSI
-  // the 53C80 at $F10000 and its DMA at $F12000 ($F06000 once DRQ is up);
-  // A6-A4 select the register
+  // A6-A4 select the 53C80 register at $F10000. V8 also supplies DACK
+  // for the DMA windows and the two pseudo-DMA aliases in the register window.
   wire scsi_stb = dev_strobe && c16_en && (scsi_sel || scsi_dack);
   scsi_bus #(.CDROM_EN(CDROM_EN)) scsi (
     .clk(clk), .reset_n(via_reset_n), .sys_reset_n(reset_n),

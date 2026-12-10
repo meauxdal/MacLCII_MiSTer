@@ -75,7 +75,7 @@ module v8 (
   output        via1_sel,
   output        scc_sel,
   output        scsi_sel,              // $F10000: the 53C80's registers
-  output        scsi_dack,             // $F12000, and $F06000 once DRQ is up
+  output        scsi_dack,             // DMA window or pseudo-DMA register alias
   output        asc_sel,
   output        swim_sel,
   output        ariel_sel,
@@ -121,7 +121,13 @@ module v8 (
   wire        d_via1 = d_io && (win == 5'h00);
   wire        d_scc  = d_io && (win == 5'h02);
   wire        d_hs   = d_io && (win == 5'h03);
-  wire        d_scsi = d_io && (win == 5'h08);
+  wire        d_scsi_win = d_io && (win == 5'h08);
+  // The register window also has a DMA alias for input-register reads
+  // and output-register writes, as in MAME's maclc SCSI wrapper.
+  wire        d_scsi_alias = d_scsi_win &&
+                            (cpu_rw_n ? a[12:1] == 12'h130 : a[12:1] == 12'h100);
+  wire        d_scsi = d_scsi_win && !d_scsi_alias;
+  wire        d_scsi_wait = d_hs || d_scsi_alias;
   wire        d_dma  = d_io && (win == 5'h09);
   wire        d_asc  = d_io && (win == 5'h0A);
   wire        d_swim = d_io && (win == 5'h0B);
@@ -129,7 +135,7 @@ module v8 (
   wire        d_pvia = d_io && (win == 5'h13);
   wire        d_w16  = d_ram || d_vram;
   wire        d_mem  = d_rom || d_w16;
-  wire        d_dev  = d_via1 || d_scc || d_hs || d_scsi || d_dma || d_asc || d_swim || d_ari || d_pvia;
+  wire        d_dev  = d_via1 || d_scc || d_scsi_win || d_hs || d_dma || d_asc || d_swim || d_ari || d_pvia;
 
   // ------------------------------------------------------------ RAM map
   reg   [7:0] cfg;
@@ -189,8 +195,8 @@ module v8 (
 
   // device cycles: strobe on clock cap-1, capture and acknowledge on cap
   wire [1:0] cap = (d_asc && cpu_rw_n) ? 2'd2 : 2'd1;          // OPEN (GLUE's ASC)
-  wire dc_adv = !cpu_as_n && (!d_hs || dcnt != 0 || scsi_drq);   // the handshake waits for DRQ
-  wire fixed_port = d_hs || d_scsi || d_dma || d_asc || d_swim || d_ari || d_pvia;
+  wire dc_adv = !cpu_as_n && (!d_scsi_wait || dcnt != 0 || scsi_drq);
+  wire fixed_port = d_hs || d_scsi_win || d_dma || d_asc || d_swim || d_ari || d_pvia;
   wire scc_go  = d_scc && (dcnt == 0) && (scc_hold == 0);
   wire capture = active && ( (fixed_port && dcnt == cap && dc_adv)
                           || (d_scc && dcnt == 2'd2)
@@ -249,7 +255,7 @@ module v8 (
   assign via1_sel  = !cpu_as_n && d_via1;
   assign scc_sel   = active && d_scc && (dcnt != 0);
   assign scsi_sel  = active && d_scsi;
-  assign scsi_dack = active && (d_dma || (d_hs && dcnt != 0));
+  assign scsi_dack = active && (d_dma || (d_scsi_wait && dcnt != 0));
   assign asc_sel   = active && d_asc;
   assign swim_sel  = active && d_swim;
   assign ariel_sel = active && d_ari;

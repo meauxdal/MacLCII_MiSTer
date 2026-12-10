@@ -28,6 +28,8 @@ module tb_v8;
   wire [12:0] dev_addr;
   wire  [7:0] dev_wdata;
   wire        via1_sel, pvia_sel, vram_we;
+  wire        scsi_sel, scsi_dack;
+  reg         scsi_drq = 0;
 
   v8 dut (
     .clk(clk), .c16_en(c16), .reset_n(reset_n),
@@ -36,9 +38,9 @@ module tb_v8;
     .mem_early(mem_early), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_be(mem_be), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .vram_we(vram_we), .vram_waddr(), .vram_be(), .vram_wdata(),
-    .via1_sel(via1_sel), .scc_sel(), .scsi_sel(), .scsi_dack(), .asc_sel(), .swim_sel(),
+    .via1_sel(via1_sel), .scc_sel(), .scsi_sel(scsi_sel), .scsi_dack(scsi_dack), .asc_sel(), .swim_sel(),
     .ariel_sel(), .pvia_sel(pvia_sel), .dev_strobe(dev_strobe), .dev_addr(dev_addr),
-    .dev_rw(), .dev_wdata(dev_wdata), .dev_rdata(8'h5A), .scsi_drq(1'b0),
+    .dev_rw(), .dev_wdata(dev_wdata), .dev_rdata(8'h5A), .scsi_drq(scsi_drq),
     .e_clk(), .c3m_en(),
     .simm_size(2'd0), .board_4m(1'b1), .cfg_we(cfg_we), .cfg_wdata(cfg_wdata), .overlay(overlay),
     .via1_irq_n(1'b1), .pvia_irq_n(1'b1), .scc_irq_n(1'b1), .nmi_n(1'b1));
@@ -65,6 +67,7 @@ module tb_v8;
   reg [1:0] got_dsack;
   reg       got_berr;
   reg [31:0] got_din;
+  reg [1:0] got_scsi_select;
 
   // to just before a c16_en edge
   task step; begin @(negedge clk); while (!c16) @(negedge clk); end endtask
@@ -76,13 +79,14 @@ module tb_v8;
       step; as_n = 0; clocks = 0;
       while (dsack_n == 2'b11 && !berr) begin step; clocks = clocks + 1; end
       got_dsack = dsack_n; got_berr = berr;
+      got_scsi_select = {scsi_sel, scsi_dack};
       step; got_din = din;
       as_n = 1;
       step;
     end
   endtask
 
-  task check(input [255:0] what, input cond);
+  task check(input string what, input cond);
     if (!cond) begin errors = errors + 1; $display("FAIL %0s", what); end
   endtask
 
@@ -128,6 +132,32 @@ module tb_v8;
     cyc(32'h50F26000, 1, 2'b01, 0);
     check("pseudo-VIA 8-bit", got_dsack == 2'b10);
 
+    // Each DMA alias only decodes its documented transfer direction.
+    cyc(32'h50F10060, 1, 2'b01, 0);
+    check("53C80 input register PIO", got_dsack == 2'b10 && got_scsi_select == 2'b10);
+    cyc(32'h50F10200, 1, 2'b01, 0);
+    check("DMA write alias read is PIO", got_dsack == 2'b10 && got_scsi_select == 2'b10);
+    cyc(32'h50F10260, 0, 2'b01, 0);
+    check("DMA read alias write is PIO", got_dsack == 2'b10 && got_scsi_select == 2'b10);
+    fork
+      cyc(32'h50F10260, 1, 2'b01, 0);
+      begin
+        wait (!as_n);
+        repeat (4) begin
+          step;
+          check("DMA read waits for DRQ", !scsi_sel && !scsi_dack && !dev_strobe && dsack_n == 2'b11);
+        end
+        scsi_drq = 1;
+      end
+    join
+    check("DMA read alias asserts only DACK", got_dsack == 2'b10 && got_scsi_select == 2'b01 &&
+                                             got_din[31:24] == 8'h5A);
+    cyc(32'h50F10200, 0, 2'b01, 32'hA5000000);
+    check("DMA write alias asserts only DACK", got_dsack == 2'b10 && got_scsi_select == 2'b01);
+    scsi_drq = 0;
+    cyc(32'h50F10200, 0, 2'b01, 0);
+    check("DMA write without DRQ times out", got_berr && got_scsi_select == 2'b00);
+
     // VRAM: 16-bit, mirrored write strobe
     cyc(32'h50F40000, 0, 2'b10, 32'hBEEFBEEF);
     check("VRAM 16-bit", got_dsack == 2'b01);
@@ -142,7 +172,8 @@ module tb_v8;
     cyc(32'h00022000, 1, 2'b00, 0);
     check("FPU absent bus error", got_berr);
 
-    if (errors == 0) $display("PASS"); else $display("%0d FAILED", errors);
+    if (errors != 0) $fatal(1, "%0d FAILED", errors);
+    $display("PASS");
     $finish;
   end
 endmodule
