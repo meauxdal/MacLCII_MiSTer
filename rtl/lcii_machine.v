@@ -171,7 +171,7 @@ module lcii_machine #(
     .ecs(ecs), .cpu_addr(cpu_addr), .cpu_as_n(cpu_as_n), .cpu_ds_n(cpu_ds_n), .cpu_rw_n(cpu_rw_n),
     .cpu_fc(cpu_fc), .cpu_siz(cpu_siz), .cpu_dout(cpu_dout), .cpu_din(cpu_din),
     .dsack_n(dsack_n), .berr(berr), .ipl_n(ipl_n),
-    .cdis(1'b0), .coff(2'b00), .pace_en(pace_en), .post_en(1'b0),
+    .cdis(1'b0), .hmmu_24(1'b0), .mmu851(1'b0), .coff(2'b00), .pace_en(pace_en), .post_en(1'b0),
     .cbreq(), .cback(1'b0), .xc_en(1'b0), .xc_flush(1'b0), .xc_big(1'b0), .dbg_xc(),
     .reset_out_n(reset_out_n), .halted(halted),
     .dbg_d6(dbg_regs[63:32]), .dbg_d7(dbg_regs[31:0]), .dbg_trg(), .dbg_exc(), .dbg_pace(),

@@ -4991,7 +4991,8 @@ begin
         --   001 = PFLUSHA
         --   100 = PFLUSH  <fc>,#mask
         --   110 = PFLUSH  <fc>,#mask,<ea>
-        -- MC68030 UM 9.6: the 68851 shared-entry derivatives are not supported.
+        -- MC68030 UM 9.6: the 68851 shared-entry derivatives are not supported
+        -- on a 68030; the kernel passes them only for its 68851 (PMMU851).
         if pflush_mode = "001" then
           -- PFLUSHA: flush all ATC entries
           for i in 0 to ATC_ENTRIES-1 loop
@@ -5000,8 +5001,11 @@ begin
             atc_buserr(i) <= '0';
             atc_fault_status(i) <= (others => '0');
           end loop;
-        elsif pflush_mode = "100" then
+        elsif pflush_mode = "100" or pflush_mode = "101" then
           -- PFLUSH FC,MASK: flush entries matching FC under mask, regardless of address.
+          -- 101 is the 68851's PFLUSHS FC,MASK (CPU020 with PMMU851 only): with
+          -- no shared (SG) entries it flushes what PFLUSH does.  111 (PFLUSHS
+          -- FC,MASK,<ea>) takes the address branch below, as 110 does.
           -- mask=0 matches any FC. FC3 is not implemented on MC68030; decode rejects
           -- brief(8)='1', so only the real 3-bit FC participates here.
           for i in 0 to ATC_ENTRIES-1 loop
@@ -5154,7 +5158,11 @@ begin
         pflush_active <= '1';
         pflush_addr <= pmmu_addr;
         pflush_fc <= pmmu_fc;
-        pflush_mode <= pmmu_brief(12 downto 10);  -- Capture PFLUSH MODE field from brief word
+        if pmmu_brief(15 downto 13) = "101" then
+          pflush_mode <= "001";                   -- the 68851's PFLUSHR: no root pointer cache, so flush all
+        else
+          pflush_mode <= pmmu_brief(12 downto 10);  -- Capture PFLUSH MODE field from brief word
+        end if;
         pflush_mask <= pmmu_brief(7 downto 5);  -- Capture FC0-FC2 comparison mask; FC3/bit8 is unsupported on MC68030
         pflush_clear_atc <= '1';
       elsif pflush_active = '1' then

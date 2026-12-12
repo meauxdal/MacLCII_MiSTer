@@ -119,7 +119,8 @@
 module tg68k #(
   parameter KCLK = 0,                  // 1: the kernel on clk_k (CLOCKING above)
   parameter BURST = 0,                 // 1 (with KCLK): burst fills on CBACK* (BURST FILLS above)
-  parameter XCACHE = 0                 // 1 (with KCLK): the Macintosh IIci's RAM cache card (THE CACHE CARD, below)
+  parameter XCACHE = 0,                // 1 (with KCLK): the Macintosh IIci's RAM cache card (THE CACHE CARD, below)
+  parameter CPU020 = 0                 // 1: a 68020 with no 68851 (the Macintosh II): the kernel's CPU020
 ) (
   input         clk,                   // 2 x C16M
   input         clk_k,                 // KCLK: the CPU clock, clk / 2, rising at the end of each phi1 clk
@@ -143,6 +144,8 @@ module tg68k #(
   input         cback,                 // CBACK* asserted, with a 32-bit termination (BURST only)
   input   [2:0] ipl_n,
   input         cdis,                  // CDIS* asserted (VIA2 PB0 low): the caches disabled
+  input         hmmu_24,               // CPU020: the Mac II HMMU's 24-bit mode (VIA2 PB3 low), below
+  input         mmu851,                // CPU020: a 68851 in the HMMU's socket (the kernel's PMMU851), below
   input   [1:0] coff,                  // {instruction cache off, data cache off}: the JTAG experiment (KNOWN ISSUES 20)
   input         pace_en,               // hold each instruction to the 68030's time (plan 1.17.5); low: unpaced
   input         post_en,               // the write pending buffer (plan 1.17.7); low: every write waited for
@@ -185,6 +188,7 @@ module tg68k #(
     assign k_clk = clk;   assign k_clkena_in = k_clkena;
   end endgenerate
   wire [31:0] k_din, k_dout, k_addr, k_addr_log, k_cacr, k_cache_op_addr;
+  wire [31:0] k_addr_pm;               // the kernel's address, before the Mac II's HMMU
   wire        k_ci, k_rmc, k_wronly, k_dibsub;
   wire  [1:0] k_dsack, k_busstate, k_siz;
   wire  [1:0] k_state;                 // the kernel's state register (busstate before its PMMU and squash terms)
@@ -215,13 +219,29 @@ module tg68k #(
   always @(posedge clk_k) kk_ipl <= ipl_n;
   wire  [2:0] k_ipl = KCLK ? kk_ipl : ipl_n;
 
+  // THE MAC II HMMU.  The Macintosh II has no PMMU: its 68020's address goes
+  // through the HMMU (MAME's hmmu_translate_addr, hmmu.v here), which in
+  // 24-bit mode maps the low 24 bits onto the 32-bit map - RAM, ROM at $4,
+  // slots $9-$E at $F9-$FE, I/O at $50F - and in 32-bit mode passes the
+  // address through.  VIA2 PB3 low selects 24-bit mode.  It stands where a
+  // 68851 would, so everything here (the posted writes' RAM test, the bus)
+  // sees the physical address; the caches keep the logical one.  CPU space
+  // (FC 7: the FPU, interrupt acknowledges) is not translated.
+  //
+  // A 68851 takes the HMMU's place (mmu851, held steady from reset): the
+  // kernel's PMMU then translates, and the HMMU passes every address through.
+  reg         kk_h24 = 1'b0;
+  always @(posedge clk_k) kk_h24 <= hmmu_24;
+  wire        k_h24 = (CPU020 != 0) && !mmu851 && (KCLK ? kk_h24 : hmmu_24) && (k_fc != 3'd7);
+  hmmu hmmu (.addr_in(k_addr_pm), .active(k_h24), .addr_out(k_addr));
+
   TG68KdotC_Kernel #(
     .SR_Read(2), .VBR_Stackframe(2), .extAddr_Mode(2), .MUL_Mode(2), .DIV_Mode(2),
-    .BitField(2), .BarrelShifter(2), .MUL_Hardware(1), .DATA_WIDTH(32)
+    .BitField(2), .BarrelShifter(2), .MUL_Hardware(1), .CPU020(CPU020), .DATA_WIDTH(32)
   ) kernel (
     .clk(k_clk), .nReset(reset_n), .clkena_in(k_clkena_in), .beat_valid(k_beat_valid),
-    .data_in(k_din), .dsack(k_dsack), .IPL(k_ipl), .IPL_autovector(1'b1), .berr(k_berr), .CPU(2'b10),
-    .addr_out(k_addr), .addr_log_out(k_addr_log), .data_write(k_dout), .siz(k_siz), .nWr(k_nwr),
+    .data_in(k_din), .dsack(k_dsack), .IPL(k_ipl), .IPL_autovector(1'b1), .berr(k_berr), .CPU(2'b10), .PMMU851(mmu851),
+    .addr_out(k_addr_pm), .addr_log_out(k_addr_log), .data_write(k_dout), .siz(k_siz), .nWr(k_nwr),
     .CACR_out(k_cacr), .cache_op_addr(k_cache_op_addr), .pmmu_cache_inhibit(k_ci), .rmc_out(k_rmc), .wronly_rd_out(k_wronly), .dib_sub_out(k_dibsub),
     .busstate(k_busstate), .FC(k_fc), .nResetOut(k_nreset_out), .clr_berr(k_clr_berr), .cp_berr_ack(k_cp_berr_ack),
     .pmmu_walker_req(w_req), .pmmu_walker_we(w_we), .pmmu_walker_addr(w_addr), .pmmu_walker_wdat(w_wdat),

@@ -120,7 +120,10 @@ entity TG68KdotC_Kernel is
 		BitField : integer := 2;			--0=>no,			1=>yes,				2=>switchable with CPU(1) 
 		
 		BarrelShifter : integer := 1;		--0=>no,			1=>yes,				2=>switchable with CPU(1)  
-		MUL_Hardware : integer := 1;	--0=>no,			1=>yes,  
+		MUL_Hardware : integer := 1;	--0=>no,			1=>yes,
+		CPU020 : integer := 0;			--1=>with CPU "10", a 68020 with no 68851 (the
+											--   Macintosh II): CpID 0 is F-line, CACR has
+											--   the 020's four bits.  The PMMU stays reset.
 		DATA_WIDTH : integer := 16		--16=>the 68000-shaped bus (two bytes a beat); 32=>the 68030's,
 											--   dynamic bus sizing by DSACK (SE30_PLAN.md 1.15)
 		);
@@ -145,6 +148,12 @@ entity TG68KdotC_Kernel is
 		IPL_autovector			: in std_logic:='0';
 		berr						: in std_logic:='0';					-- only 68000 Stackpointer dummy
 		CPU						: in std_logic_vector(1 downto 0);  -- 00->68000  01->68010  10->68030 (with PMMU)
+		-- CPU020: a 68851 is fitted (the Mac II's OSD option "MMU: 68851").  The
+		-- CpID 0 general instructions (F000-F03F) then reach the PMMU with the
+		-- 68851's additions A/UX uses: PMOVE with Dn, An, (An)+, -(An) and
+		-- #imm (TC), PFLUSHS (modes 101/111) and PFLUSHR (An); TT0/TT1 are
+		-- F-line.  Every other CpID 0 form stays F-line.  Ignored without CPU020.
+		PMMU851					: in std_logic:='0';
 		addr_out					: out std_logic_vector(31 downto 0);
 		addr_log_out				: out std_logic_vector(31 downto 0);  -- the access's logical address, beside addr_out's physical one: the 68030's caches are logically tagged (SE30_PLAN.md 1.16)
 		data_write				: out std_logic_vector(DATA_WIDTH-1 downto 0);
@@ -999,6 +1008,7 @@ architecture logic of TG68KdotC_Kernel is
 	-- Helper signals: use latched values when F-line context valid
 	signal pmmu_brief          : std_logic_vector(15 downto 0);
 	signal pmmu_opcode         : std_logic_vector(15 downto 0);
+	signal m851                : std_logic;  -- CPU020 with the 68851 fitted (PMMU851)
 	signal pmmu_reg_part_d  : std_logic;
 	signal pmmu_reg_part_int : std_logic;
 	signal pmmu_reg_we_d    : std_logic;
@@ -1260,6 +1270,7 @@ BEGIN
   -- F-Line Context: Helper signals select latched values when context valid
   pmmu_brief  <= fline_brief_latch when fline_context_valid = '1' else brief;
   pmmu_opcode <= fline_opcode_latch when fline_context_valid = '1' else opcode;
+  m851 <= PMMU851 when CPU020 = 1 else '0';
 
   -- PMMU register interface connected (enabled for 68020-30)
   pmmu_reg_we   <= pmmu_reg_we_d when CPU(1) = '1' else '0';
@@ -1517,6 +1528,7 @@ BEGIN
   -- PMOVE <ea>,<MMU reg>: use data_read (combinational) so the freshly returned bus data is written immediately
   -- pmove_decode_wait already ensured the bus cycle finished; data_read carries the just-fetched operand without waiting for the ea_data register update
   pmmu_src_data   <= data_read when (micro_state = pmove_mem_to_mmu_hi or micro_state = pmove_mem_to_mmu_lo) else
+                     pmove_disp_latched when micro_state = pmmu_ld_nn else   -- the 68851's PMOVE #imm,TC
                      pmmu_dn_data;
 
   tc_enable_write <= '1' when pmmu_reg_we_d = '1' and pmmu_reg_sel_int = "10000" and
@@ -7199,7 +7211,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			 cp_prim, cp_pcdone, opcode_pc, fline_opcode_latch, fline_context_valid, clkena_lw,
 			 cp_ea_ok, cp_pv, cp_len, cp_part, cp_psize, cp_psize0, cp_data, cp_half, cp_mm, cp_mmcnt, regfile,
 			 cp_ss, cp_frcp, cp_badlen, cp_scc, cp_w, cp_irq_take, cp_f9, cp_nocp, cp_twait,
-			 cp_bf_now, cp_bk_st, cp_bk_ss, cp_bk_dt, cp_bk_cir, cp_bk_mem, cp_bk_off, cp_bk_wd, cp_rb, trap_mmu_berr)
+			 cp_bf_now, cp_bk_st, cp_bk_ss, cp_bk_dt, cp_bk_cir, cp_bk_mem, cp_bk_off, cp_bk_wd, cp_rb, trap_mmu_berr,
+			 m851)
 	variable v_rte_format_valid : std_logic;
 	BEGIN
 		TG68_PC_brw <= '0';
@@ -9152,7 +9165,23 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                 -- BUG FIX: Must handle PMMU instructions FIRST before falling through to cpSAVE/cpRESTORE
                 -- The opcode check must be complete here, not relying on IF-ELSIF fallthrough
                 --IF cpu="11" AND opcode(11 downto 8)="0000" THEN -- F000: PMOVE
-                IF cpu(1)='1' AND opcode(11 downto 8)="0000" THEN -- F000-F0FF: All PMMU instructions
+                -- CPU020: a 68020 with no 68851.  CpID 0 has no coprocessor
+                -- to answer the initiating access, so every CpID 0 opcode
+                -- is F-line, privileged or not; only cpSAVE and cpRESTORE,
+                -- privileged in the CPU itself, are checked first.
+                -- With a 68851 (m851) the general group, F000-F03F, goes on
+                -- to the PMMU below; the rest of CpID 0 (PScc, PBcc, PSAVE
+                -- ... none of which A/UX uses) stays as above.
+                IF CPU020=1 AND opcode(11 downto 9)="000" AND
+                   NOT (m851='1' AND opcode(8 downto 6)="000") AND
+                   (SVmode='1' OR opcode(8 downto 7)/="10") THEN
+					trap_1111 <= '1';
+					trapmake <= '1';
+                ELSIF CPU020=1 AND opcode(11 downto 9)="000" AND
+                      NOT (m851='1' AND opcode(8 downto 6)="000") THEN
+					trap_priv <= '1';
+					trapmake <= '1';
+                ELSIF cpu(1)='1' AND opcode(11 downto 8)="0000" THEN -- F000-F0FF: All PMMU instructions
 					-- BUG #209 FIX: PMMU instructions require supervisor mode
 					IF SVmode='1' THEN
 						-- Fetch extension word to determine PMMU instruction type
@@ -9455,7 +9484,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				-- BUG #387 DEBUG: Trace pmmu_ld_nn state at clkena_lw time
 				if micro_state = pmmu_ld_nn and fline_context_valid = '1' and
 				   fline_opcode_latch(15 downto 12)="1111" and
-				   fline_opcode_latch(5 downto 3)="111" and fline_opcode_latch(2 downto 0)="001" then
+				   fline_opcode_latch(5 downto 3)="111" and
+				   (fline_opcode_latch(2 downto 0)="001" or fline_opcode_latch(2 downto 0)="100") then
 					if nextpass = '0' then
 						report "BUG387_LW: nextpass=0 last_opc_read=" & integer'image(conv_integer(last_opc_read)) & " data_read=" & integer'image(conv_integer(data_read(15 downto 0))) severity note;
 						pmove_disp_latched <= last_opc_read & data_read(15 downto 0);
@@ -9625,11 +9655,22 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					-- through set(longaktion) at line 3202, corrupting memmask to "100001".
 					-- This causes extra bus cycles with clkena_lw='0' where PC advances without
 					-- progress, overrunning the next instruction by 4 bytes.
-					IF nextpass='0' AND fline_opcode_latch(2 downto 0)="001" THEN
+					IF nextpass='0' AND (fline_opcode_latch(2 downto 0)="001" OR fline_opcode_latch(2 downto 0)="100") THEN
 						-- First word of .L address fetched, stay in pmmu_ld_nn for second word
 						setstate <= "00";  -- Allow fetch of second word
 						setnextpass <= '1';
 						next_micro_state_c <= pmmu_ld_nn;
+					ELSIF fline_opcode_latch(2 downto 0)="100" THEN
+						-- The 68851's PMOVE #imm,TC: both data words are in
+						-- pmove_disp_latched, which pmmu_src_data routes to TC
+						-- (the decode allowed #imm for TC only).  No bus cycle.
+						-- It retires through pmmu_dn_read_wait: ending here, where
+						-- the F-line context is held, would leave it valid for the
+						-- next PMMU instruction.
+						set_exec(pmmu_wr) <= '1';
+						setnextpass <= '0';
+						setstate <= "01";
+						next_micro_state_c <= pmmu_dn_read_wait;
 					ELSE
 						-- Second word of .L or single word of .W fetched, proceed to EA
 						set(get_ea_now) <='1';
@@ -11824,9 +11865,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         -- Extension word validation per MC68030 UM:
                         -- Bits 7:0 must be zero (reserved). FD+Read is illegal (PMOVEFD is write-only).
                         -- MMUSR: FD must always be zero (both read and write).
+                        -- A 68851 has no TT0/TT1: A/UX reads TT0 to tell a 68030
+                        -- from a 68020 and 68851, and must take the F-line here.
                         IF pmmu_brief(7 downto 0) /= "00000000" OR
                            (pmmu_brief(9) = '1' AND pmmu_brief(8) = '1') OR
-                           (pmmu_brief(14 downto 10) = "11000" AND pmmu_brief(8) = '1') THEN
+                           (pmmu_brief(14 downto 10) = "11000" AND pmmu_brief(8) = '1') OR
+                           (m851 = '1' AND pmmu_brief(15 downto 13) = "000") THEN
                              -- WinUAE op_illg routes invalid F-line forms to vector 11.
                              trap_1111 <= '1';
                              trapmake <= '1';
@@ -11838,13 +11882,28 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		                        -- every MMU register (TC/TT0/TT1/MMUSR included, not just CRP/SRP).
 		                        -- The EA mode check alone determines legality; the register
 		                        -- selector (pmmu_brief) is irrelevant to this check.
-		                        ELSIF (pmmu_opcode(5 downto 3)="000") OR
+		                        ELSIF m851 = '0' AND
+		                             ((pmmu_opcode(5 downto 3)="000") OR
 		                              (pmmu_opcode(5 downto 3)="001") OR
 		                              (pmmu_opcode(5 downto 3)="011") OR
 		                              (pmmu_opcode(5 downto 3)="100") OR
 		                              (pmmu_opcode(5 downto 3)="111" and pmmu_opcode(2)='1') OR
-		                              (pmmu_opcode(5 downto 3)="111" and pmmu_opcode(2 downto 1)="01") THEN
+		                              (pmmu_opcode(5 downto 3)="111" and pmmu_opcode(2 downto 1)="01")) THEN
 		                             -- Invalid PMOVE EA mode: F-line per WinUAE op_illg.
+		                             trap_1111 <= '1';
+		                             trapmake <= '1';
+		                        -- The 68851 (MC68851UM 6.2, PMOVE) also takes Dn and An
+		                        -- for its registers of 32 bits or fewer (TC, PSR here,
+		                        -- not CRP/SRP), (An)+ and -(An) for all, and #imm as a
+		                        -- source.  Here #imm is TC only (the one A/UX loads),
+		                        -- and PC-relative sources stay F-line: neither is used.
+		                        ELSIF m851 = '1' AND
+		                             (((pmmu_opcode(5 downto 3)="000" OR pmmu_opcode(5 downto 3)="001") AND
+		                               (pmmu_brief(14 downto 10)="10010" OR pmmu_brief(14 downto 10)="10011")) OR
+		                              (pmmu_opcode(5 downto 3)="111" AND pmmu_opcode(2 downto 0)="100" AND
+		                               (pmmu_brief(9)='1' OR pmmu_brief(14 downto 10)/="10000")) OR
+		                              (pmmu_opcode(5 downto 3)="111" AND pmmu_opcode(2 downto 1)="01") OR
+		                              (pmmu_opcode(5 downto 3)="111" AND pmmu_opcode(2 downto 0)>"100")) THEN
 		                             trap_1111 <= '1';
 		                             trapmake <= '1';
 		                        ELSE
@@ -11860,8 +11919,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              -- Transition based on EA mode.
                              -- BUG #377 FIX: Use pmmu_opcode throughout (fline_opcode_latch)
                              CASE pmmu_opcode(5 downto 3) IS
-	                                    WHEN "000" =>
-	                                        -- Dn direct PMOVE for TC/TT0/TT1/MMUSR.
+	                                    WHEN "000" | "001" =>
+	                                        -- Dn (and An) direct PMOVE: only the 68851 gets here.
 	                                        set(ea_build) <= '0';
 	                                        IF pmmu_brief(14 downto 10) = "11000" THEN
 	                                            datatype <= "01"; -- Word for MMUSR
@@ -11882,8 +11941,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 	                                            setstate <= "01";
 	                                            next_micro_state_c <= idle;
 	                                        END IF;
-	                                    WHEN "010" =>
-	                                        -- (An). Per BUG #398 FIX,
+	                                    WHEN "010" | "011" | "100" =>
+	                                        -- (An), and the 68851's (An)+ and -(An). Per BUG #398 FIX,
                                         -- clear ea_build for simple modes so the
                                         -- generic EA decoder does not re-fire
                                         -- presub at pmove_*_to_*_hi. Postadd for
@@ -11949,11 +12008,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                             -- Route to PMMU-specific state that uses fline_opcode_latch/pmmu_brief
                                             setstate <= "01";
                                             next_micro_state_c <= pmmu_ld_nn;
-                                        ELSIF pmmu_opcode(2 downto 0) = "001" THEN
+                                        ELSIF pmmu_opcode(2 downto 0) = "001" OR pmmu_opcode(2 downto 0) = "100" THEN
                                             -- (xxx).L: addr_hi fetched during pmove_decode, need state="00" to fetch addr_lo
                                             -- Route to PMMU-specific state that uses fline_opcode_latch/pmmu_brief
                                             -- Override the default setstate="01" (line 6147) - we need a bus
                                             -- cycle to fetch the second address word.
+                                            -- The 68851's PMOVE #imm,TC fetches its two data words the
+                                            -- same way; pmmu_ld_nn then writes them to TC.
                                             setstate <= "00";
                                             next_micro_state_c <= pmmu_ld_nn;
                                         ELSE
@@ -12026,15 +12087,21 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                      trapmake <= '1';
                              END CASE;
                         END IF;
-                    ELSIF pmmu_brief(15 downto 13) = "001" AND (pmmu_brief(12 downto 10) = "001" OR pmmu_brief(12 downto 10) = "100" OR pmmu_brief(12 downto 10) = "110") THEN
+                    ELSIF pmmu_brief(15 downto 13) = "001" AND (pmmu_brief(12 downto 10) = "001" OR pmmu_brief(12 downto 10) = "100" OR pmmu_brief(12 downto 10) = "110" OR
+                          (m851 = '1' AND (pmmu_brief(12 downto 10) = "101" OR pmmu_brief(12 downto 10) = "111"))) THEN
                         -- PFLUSH
 	                        -- MC68030 implements only PFLUSHA, PFLUSH <fc>,#mask and
 	                        -- PFLUSH <fc>,#mask,<ea>. WinUAE decodes the full mode field
 	                        -- as brief(12:8): 00100, 10000, and 11000 are valid.
 	                        -- For PFLUSHA (mode 001), the mask field must be 0000 and
 	                        -- the FC selector must be 00000.
+	                        -- The 68851 adds PFLUSHS (modes 101, 111: the shared
+	                        -- entries too, and with SG dropped every entry is
+	                        -- unshared, so they are 100 and 110) and the FC3 mask
+	                        -- bit, brief(8): a 68020 drives no FC3, so only the
+	                        -- low three bits take part.
 	                        IF (pmmu_brief(12 downto 10) = "001" AND pmmu_brief(9 downto 0) /= "0000000000") OR
-	                           pmmu_brief(9 downto 8) /= "00" THEN
+	                           pmmu_brief(9) /= '0' OR (m851 = '0' AND pmmu_brief(8) /= '0') THEN
 	                             trap_1111 <= '1';
 	                             trapmake <= '1';
                         ELSIF pmmu_brief(12 downto 10) /= "001" AND pmmu_brief(4 downto 3) = "11" THEN
@@ -12045,7 +12112,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              trapmake <= '1';
                         ELSE
                              set_exec(pmmu_pflush) <= '1';
-                             IF pmmu_brief(12 downto 10) = "110" THEN
+                             IF pmmu_brief(12 downto 10) = "110" OR pmmu_brief(12 downto 10) = "111" THEN
                              -- PFLUSH with EA: MC68030 MMU instructions are limited to
                              -- control-alterable addressing modes. That permits
                              -- (An), (d16,An), (d8,An,Xn), (xxx).W, and (xxx).L only.
@@ -12091,6 +12158,15 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              next_micro_state_c <= pflush1;
                          END IF;
                         END IF;
+                    ELSIF m851 = '1' AND pmmu_brief = x"A000" AND pmmu_opcode(5 downto 3) = "010" THEN
+                        -- The 68851's PFLUSHR (An): flush the root pointer cache
+                        -- entry that matches the 64-bit operand.  With no root
+                        -- pointer cache the ATC is flushed instead (the PMMU
+                        -- takes brief(15:13)="101" as PFLUSHA), and the operand
+                        -- is not read.  Other EA modes are F-line: A/UX uses (A0).
+                        set_exec(pmmu_pflush) <= '1';
+                        setstate <= "01";
+                        next_micro_state_c <= pflush1;
                     ELSIF pmmu_brief(15 downto 13) = "100" THEN
                         -- PTEST
                         -- BUG #393 FIX: Mode-specific dispatch (same as PLOAD fix)
@@ -12404,8 +12480,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- - brief(12:10)="001": PFLUSHA
                     -- - brief(12:10)="100": PFLUSH <fc>,#mask
                     -- - brief(12:10)="110": PFLUSH <fc>,#mask,<ea>
-                    -- Shared-entry forms (mode 101/111) and FC3 mask usage (brief(8))
-                    -- are 68851-only and are rejected before reaching this state.
+                    -- Shared-entry forms (mode 101/111), FC3 mask usage (brief(8))
+                    -- and PFLUSHR are 68851-only: they reach this state only with m851.
                     -- PMMU module handles the actual ATC flush operation.
                     -- BUG #147 FIX: setstate="01" prevents extra PC increment when exiting pflush1
                     -- Without this, setstate defaults to "00" (fetch), causing PC+2 over-increment
@@ -12763,10 +12839,18 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		    --   Bit 13: WA - Write Allocate (sticky)
 		    -- Self-clearing bits MUST be written to trigger cache_inv_req
 		    -- They auto-clear on the next clkena_lw cycle
-		    CACR(4 downto 0) <= reg_QA(4 downto 0);   -- EI, FI, CEI, CI, IBE
-		    CACR(7 downto 5) <= (others => '0');       -- Reserved bits
-		    CACR(13 downto 8) <= reg_QA(13 downto 8); -- ED, FD, CED, CD, DBE, WA
-		    CACR(31 downto 14) <= (others => '0');     -- Reserved bits
+		    if CPU020 = 1 then
+		      -- The 68020's CACR: E, F, CE, C only, so no burst and
+		      -- no data cache; ED reads back 0, as software that
+		      -- tells a 020 from a 030 by setting it expects.
+		      CACR <= (others => '0');
+		      CACR(3 downto 0) <= reg_QA(3 downto 0);
+		    else
+		      CACR(4 downto 0) <= reg_QA(4 downto 0);   -- EI, FI, CEI, CI, IBE
+		      CACR(7 downto 5) <= (others => '0');       -- Reserved bits
+		      CACR(13 downto 8) <= reg_QA(13 downto 8); -- ED, FD, CED, CD, DBE, WA
+		      CACR(31 downto 14) <= (others => '0');     -- Reserved bits
+		    end if;
 		  when X"800" => USP <= reg_QA; -- BUG #18: USP -- 68010+
 		  when X"801" => VBR <= reg_QA; -- 68010+
 		  when X"802" => CAAR <= reg_QA; -- CAAR -- 68020+
