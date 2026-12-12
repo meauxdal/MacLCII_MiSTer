@@ -124,6 +124,9 @@ entity TG68KdotC_Kernel is
 		CPU020 : integer := 0;			--1=>with CPU "10", a 68020 with no 68851 (the
 											--   Macintosh II): CpID 0 is F-line, CACR has
 											--   the 020's four bits.  The PMMU stays reset.
+		PMMU : integer := 1;			--0 (CPU020 only)=>the PMMU left out, for a 68020
+											--   that never has a 68851 (the LC): every address
+											--   passes through and PMMU851 is ignored.
 		DATA_WIDTH : integer := 16		--16=>the 68000-shaped bus (two bytes a beat); 32=>the 68030's,
 											--   dynamic bus sizing by DSACK (SE30_PLAN.md 1.15)
 		);
@@ -1176,6 +1179,7 @@ BEGIN
   pmmu_cpu_reset <= '0';
 
   -- PMMU (68030) instance (identity translation for now)
+  g_pmmu: IF PMMU /= 0 GENERATE
   PMMU_030: entity work.TG68K_PMMU_030
     port map(
       clk           => clk,
@@ -1257,6 +1261,57 @@ BEGIN
       debug_illegal_reg_sel => open,  -- BUG #446: sticky latch, SignalTap-only
       cpu_reset            => pmmu_cpu_reset
     );
+  END GENERATE;
+
+  -- PMMU = 0: no PMMU.  Its outputs are what the PMMU drives with TC, TT0
+  -- and TT1 disabled, as they stay on a 68020 (CPU020: every CpID 0 opcode
+  -- is F-line, so nothing can enable them): the address passes through,
+  -- CPU space is cache-inhibited, and there are no faults, walks or busy
+  -- cycles.  Synthesis then drops the kernel's translation paths too.
+  g_nopmmu: IF PMMU = 0 GENERATE
+    ASSERT CPU020 = 1 REPORT "TG68KdotC_Kernel: PMMU = 0 needs CPU020 = 1" SEVERITY failure;
+    pmmu_addr_phys_int  <= pmmu_addr_log_int;
+    pmmu_ch_inhibit     <= '1' WHEN pmmu_fc = "111" ELSE '0';
+    pmmu_wr_protect     <= '0';
+    pmmu_reg_rdat       <= (OTHERS => '0');
+    pmmu_fault          <= '0';
+    pmmu_fault_stat     <= (OTHERS => '0');
+    pmmu_fault_addr_out <= (OTHERS => '0');
+    pmmu_fault_fc_out   <= (OTHERS => '0');
+    pmmu_fault_rw_out   <= '0';
+    pmmu_fault_is_insn_out <= '0';
+    pmmu_tc_en          <= '0';
+    pmmu_mem_req        <= '0';
+    pmmu_mem_we         <= '0';
+    pmmu_mem_addr       <= (OTHERS => '0');
+    pmmu_mem_wdat       <= (OTHERS => '0');
+    pmmu_busy           <= '0';
+    pmmu_config_err     <= '0';
+    pmmu_desc_addr      <= (OTHERS => '0');
+    pmmu_debug_mmusr    <= (OTHERS => '0');
+    debug_pmmu_tc       <= (OTHERS => '0');
+    debug_pmmu_tt0      <= (OTHERS => '0');
+    debug_pmmu_tt1      <= (OTHERS => '0');
+    debug_pmmu_crp_hi   <= (OTHERS => '0');
+    debug_pmmu_crp_lo   <= (OTHERS => '0');
+    debug_pmmu_srp_hi   <= (OTHERS => '0');
+    debug_pmmu_srp_lo   <= (OTHERS => '0');
+    debug_pmmu_wstate   <= (OTHERS => '0');
+    debug_pmmu_atc_buserr <= (OTHERS => '0');
+    debug_pmmu_atc_valid  <= (OTHERS => '0');
+    pmmu_pending_flags  <= (OTHERS => '0');
+    debug_pmmu_fault_status <= (OTHERS => '0');
+    debug_pmmu_saved_addr   <= (OTHERS => '0');
+    debug_pmmu_walk_desc_addr <= (OTHERS => '0');
+    debug_pmmu_walk_desc_data <= (OTHERS => '0');
+    debug_pmmu_ptr1_desc_addr <= (OTHERS => '0');
+    debug_pmmu_ptr1_desc_data <= (OTHERS => '0');
+    debug_pmmu_ptr2_desc_addr <= (OTHERS => '0');
+    debug_pmmu_ptr2_desc_data <= (OTHERS => '0');
+    debug_pmmu_ptr3_desc_addr <= (OTHERS => '0');
+    debug_pmmu_ptr3_desc_data <= (OTHERS => '0');
+    debug_pmmu_saved_fc <= (OTHERS => '0');
+  END GENERATE;
 
   debug_pmmu_pending_flags <= pmmu_pending_flags;
 
@@ -1270,7 +1325,7 @@ BEGIN
   -- F-Line Context: Helper signals select latched values when context valid
   pmmu_brief  <= fline_brief_latch when fline_context_valid = '1' else brief;
   pmmu_opcode <= fline_opcode_latch when fline_context_valid = '1' else opcode;
-  m851 <= PMMU851 when CPU020 = 1 else '0';
+  m851 <= PMMU851 when CPU020 = 1 and PMMU /= 0 else '0';
 
   -- PMMU register interface connected (enabled for 68020-30)
   pmmu_reg_we   <= pmmu_reg_we_d when CPU(1) = '1' else '0';

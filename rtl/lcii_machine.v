@@ -44,7 +44,8 @@
 `timescale 1ns/1ps
 
 module lcii_machine #(
-  parameter CDROM_EN = 1               // the CD-ROM at SCSI ID 3
+  parameter CDROM_EN = 1,              // the CD-ROM at SCSI ID 3
+  parameter CPU020   = 0               // 1: the LC: a 68020 with the LC's HMMU and no PMMU (tg68k.v)
 ) (
   input         clk,
   input         clk_k,
@@ -162,16 +163,17 @@ module lcii_machine #(
   wire  [1:0] cpu_siz, dsack_n;
   wire        c16_en = phi1;
   wire        egret_reset_680x0;
+  wire        pvia_hmmu_24;          // CPU020: the LC HMMU's 24-bit mode, pseudo-VIA PB3 low
   wire        cpu_reset_n = reset_n && !egret_reset_680x0;
 
   // post_en 0: the write buffer assumes a 32-bit RAM port (the LC II's is
   // 16-bit).  No CDIS* line on this board.
-  tg68k cpu (
+  tg68k #(.CPU020(CPU020), .HMMU_LC(1), .PMMU(CPU020 ? 0 : 1)) cpu (
     .clk(clk), .clk_k(clk_k), .phi1(phi1), .phi2(phi2), .reset_n(cpu_reset_n),
     .ecs(ecs), .cpu_addr(cpu_addr), .cpu_as_n(cpu_as_n), .cpu_ds_n(cpu_ds_n), .cpu_rw_n(cpu_rw_n),
     .cpu_fc(cpu_fc), .cpu_siz(cpu_siz), .cpu_dout(cpu_dout), .cpu_din(cpu_din),
     .dsack_n(dsack_n), .berr(berr), .ipl_n(ipl_n),
-    .cdis(1'b0), .hmmu_24(1'b0), .mmu851(1'b0), .coff(2'b00), .pace_en(pace_en), .post_en(1'b0),
+    .cdis(1'b0), .hmmu_24(pvia_hmmu_24), .mmu851(1'b0), .coff(2'b00), .pace_en(pace_en), .post_en(1'b0),
     .cbreq(), .cback(1'b0), .xc_en(1'b0), .xc_flush(1'b0), .xc_big(1'b0), .dbg_xc(),
     .reset_out_n(reset_out_n), .halted(halted),
     .dbg_d6(dbg_regs[63:32]), .dbg_d7(dbg_regs[31:0]), .dbg_trg(), .dbg_exc(), .dbg_pace(),
@@ -293,7 +295,7 @@ module lcii_machine #(
     .we(!dev_rw), .req(pvia_sel && (dev_rw || (dev_strobe && c16_en))),
     .vblank_irq(vblank_s), .slot_irq(1'b0), .asc_irq(asc_irq), .scsi_irq(1'b0), .scsi_drq(1'b0),
     .irq_out(pvia_irq), .ram_config(8'h00), .monitor_id(monitor_id), .video_config(pvia_vcfg),
-    .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set));
+    .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set), .hmmu_24(pvia_hmmu_24));
 
   // ------------------------------------------------------------- ASC
   v8_asc asc (

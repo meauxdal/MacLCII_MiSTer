@@ -19,7 +19,7 @@ if [ ! -f $OBJ/kernel.v ] || [ -n "$(find $T -name '*.vhd' -newer $OBJ/kernel.v)
   ghdl synth $G --latches -gSR_Read=2 -gVBR_Stackframe=2 -gextAddr_Mode=2 -gMUL_Mode=2 -gDIV_Mode=2 \
     -gBitField=2 -gBarrelShifter=2 -gMUL_Hardware=1 -gDATA_WIDTH=32 \
     --out=verilog TG68KdotC_Kernel 2>/dev/null |
-    sed 's/^module TG68KdotC_Kernel$/module TG68KdotC_Kernel #(parameter SR_Read=0, VBR_Stackframe=0, extAddr_Mode=0, MUL_Mode=0, DIV_Mode=0, BitField=0, BarrelShifter=0, MUL_Hardware=0, CPU020=0, DATA_WIDTH=0)/'     > $OBJ/kernel.v.tmp
+    sed 's/^module TG68KdotC_Kernel$/module TG68KdotC_Kernel #(parameter SR_Read=0, VBR_Stackframe=0, extAddr_Mode=0, MUL_Mode=0, DIV_Mode=0, BitField=0, BarrelShifter=0, MUL_Hardware=0, CPU020=0, PMMU=0, DATA_WIDTH=0)/'     > $OBJ/kernel.v.tmp
   mv $OBJ/kernel.v.tmp $OBJ/kernel.v
 fi
 

@@ -1,4 +1,4 @@
-// Mac II HMMU / AMU address translation
+// Mac II HMMU / AMU address translation, or the LC's (LC = 1)
 //
 // When VIA2 PB3 is driven low (DDRB[3]=1 and ORB[3]=0), the Mac II HMMU
 // is active: the low 24 bits of every CPU bus cycle get remapped to the
@@ -20,8 +20,15 @@
 // When PB3 is high (DDRB[3]=1, ORB[3]=1) or configured as input, the
 // HMMU is inactive and the address passes through unchanged (full 32-bit
 // mode). Purely combinational.
+//
+// LC = 1, the LC's HMMU (MAME M68K_HMMU_ENABLE_LC): 24-bit mode only
+// clears the high byte.  The V8 decodes A31 and A23-A0, so the low 24 bits
+// already land on its 24-bit map; clearing A31 keeps a handle's flag byte
+// off the PDS slot space.
 
-module hmmu (
+module hmmu #(
+    parameter LC = 0              // 1: the LC's HMMU (above)
+) (
     input  [31:0] addr_in,
     input         active,       // 1 = 24-bit HMMU mode, 0 = passthrough
     output [31:0] addr_out
@@ -47,5 +54,5 @@ module hmmu (
     // In 24-bit mode the Mac II HMMU/AMU masks off the CPU address high byte.
     // Resource handles and master-pointer flags commonly use high bits such as
     // $A0; those still must translate through the low 24-bit address.
-    assign addr_out = active ? xlated : addr_in;
+    assign addr_out = !active ? addr_in : LC ? {8'h00, lo} : xlated;
 endmodule

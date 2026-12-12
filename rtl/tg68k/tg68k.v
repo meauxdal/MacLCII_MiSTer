@@ -120,7 +120,9 @@ module tg68k #(
   parameter KCLK = 0,                  // 1: the kernel on clk_k (CLOCKING above)
   parameter BURST = 0,                 // 1 (with KCLK): burst fills on CBACK* (BURST FILLS above)
   parameter XCACHE = 0,                // 1 (with KCLK): the Macintosh IIci's RAM cache card (THE CACHE CARD, below)
-  parameter CPU020 = 0                 // 1: a 68020 with no 68851 (the Macintosh II): the kernel's CPU020
+  parameter CPU020 = 0,                // 1: a 68020 with no 68851 (the Macintosh II): the kernel's CPU020
+  parameter HMMU_LC = 0,               // CPU020: 1 for the LC's HMMU (24-bit mode clears A31-A24), 0 the Mac II's
+  parameter PMMU = 1                   // 0 (CPU020 only): no PMMU, so no 68851 (the LC); mmu851 is ignored
 ) (
   input         clk,                   // 2 x C16M
   input         clk_k,                 // KCLK: the CPU clock, clk / 2, rising at the end of each phi1 clk
@@ -144,7 +146,7 @@ module tg68k #(
   input         cback,                 // CBACK* asserted, with a 32-bit termination (BURST only)
   input   [2:0] ipl_n,
   input         cdis,                  // CDIS* asserted (VIA2 PB0 low): the caches disabled
-  input         hmmu_24,               // CPU020: the Mac II HMMU's 24-bit mode (VIA2 PB3 low), below
+  input         hmmu_24,               // CPU020: the HMMU's 24-bit mode (VIA2 PB3 low; the LC's pseudo-VIA PB3), below
   input         mmu851,                // CPU020: a 68851 in the HMMU's socket (the kernel's PMMU851), below
   input   [1:0] coff,                  // {instruction cache off, data cache off}: the JTAG experiment (KNOWN ISSUES 20)
   input         pace_en,               // hold each instruction to the 68030's time (plan 1.17.5); low: unpaced
@@ -230,17 +232,24 @@ module tg68k #(
   //
   // A 68851 takes the HMMU's place (mmu851, held steady from reset): the
   // kernel's PMMU then translates, and the HMMU passes every address through.
+  //
+  // THE LC HMMU (HMMU_LC).  The LC's 68020 has the same control, the
+  // pseudo-VIA's PB3 (MAME v8.cpp via2_pb_w), low for 24-bit mode, but the
+  // V8 needs no remapping: it decodes only A31 and A23-A0, so 24-bit mode
+  // just clears the high byte (MAME M68K_HMMU_ENABLE_LC).  The LC has no
+  // 68851 socket (PMMU = 0).
   reg         kk_h24 = 1'b0;
   always @(posedge clk_k) kk_h24 <= hmmu_24;
-  wire        k_h24 = (CPU020 != 0) && !mmu851 && (KCLK ? kk_h24 : hmmu_24) && (k_fc != 3'd7);
-  hmmu hmmu (.addr_in(k_addr_pm), .active(k_h24), .addr_out(k_addr));
+  wire        k_851 = (PMMU != 0) && mmu851;
+  wire        k_h24 = (CPU020 != 0) && !k_851 && (KCLK ? kk_h24 : hmmu_24) && (k_fc != 3'd7);
+  hmmu #(.LC(HMMU_LC)) hmmu (.addr_in(k_addr_pm), .active(k_h24), .addr_out(k_addr));
 
   TG68KdotC_Kernel #(
     .SR_Read(2), .VBR_Stackframe(2), .extAddr_Mode(2), .MUL_Mode(2), .DIV_Mode(2),
-    .BitField(2), .BarrelShifter(2), .MUL_Hardware(1), .CPU020(CPU020), .DATA_WIDTH(32)
+    .BitField(2), .BarrelShifter(2), .MUL_Hardware(1), .CPU020(CPU020), .PMMU(PMMU), .DATA_WIDTH(32)
   ) kernel (
     .clk(k_clk), .nReset(reset_n), .clkena_in(k_clkena_in), .beat_valid(k_beat_valid),
-    .data_in(k_din), .dsack(k_dsack), .IPL(k_ipl), .IPL_autovector(1'b1), .berr(k_berr), .CPU(2'b10), .PMMU851(mmu851),
+    .data_in(k_din), .dsack(k_dsack), .IPL(k_ipl), .IPL_autovector(1'b1), .berr(k_berr), .CPU(2'b10), .PMMU851(k_851),
     .addr_out(k_addr_pm), .addr_log_out(k_addr_log), .data_write(k_dout), .siz(k_siz), .nWr(k_nwr),
     .CACR_out(k_cacr), .cache_op_addr(k_cache_op_addr), .pmmu_cache_inhibit(k_ci), .rmc_out(k_rmc), .wronly_rd_out(k_wronly), .dib_sub_out(k_dibsub),
     .busstate(k_busstate), .FC(k_fc), .nResetOut(k_nreset_out), .clr_berr(k_clr_berr), .cp_berr_ack(k_cp_berr_ack),

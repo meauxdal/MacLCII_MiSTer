@@ -62,7 +62,12 @@ module pseudovia(
     // the ROM programs the config (via2_config_w -> ram_size(data)). Before that,
     // the overlay-clear map is ram_size(0xc0) == only $800000-$9FFFFF, so the
     // boot RAM-bank probe never finds a (phantom) bank at $0.
-    output reg ram_configured
+    output reg ram_configured,
+
+    // The LC's HMMU (tg68k.v HMMU_LC): Port B bit 3 low selects 24-bit
+    // mode (MAME v8.cpp via2_pb_w).  Set only by a Port B write: MAME's
+    // HMMU starts disabled, 32-bit, while port_b resets to 0.
+    output reg hmmu_24
 );
 
 // RAM config output: expose current value for address controller
@@ -139,6 +144,7 @@ wire [3:0] compat_reg = addr[12:9];
 always @(posedge clk_sys) begin
     if (reset) begin
         port_b <= 8'h00;
+        hmmu_24 <= 1'b0;
         ram_cfg <= ram_config;  // Init from hardware config (MAME: ram_size(0xC0))
         ram_configured <= 1'b0; // $0 mirror disabled until ROM programs config
         ifr <= 8'h00;
@@ -229,6 +235,7 @@ always @(posedge clk_sys) begin
                     case (reg_sel)
                         3'b000: begin  // $00: Port B
                             port_b <= data_in;
+                            hmmu_24 <= !data_in[3];
                             `ifdef VERBOSE_TRACE
                             $display("PVIA: WRITE Port B = %02x @%0t", data_in, $time);
                             `endif
