@@ -31,6 +31,10 @@ module pseudovia(
     // ROM's own T+4s cold-boot RESET would otherwise unmap RAM under the
     // running boot).
     input soft_rst,
+    // The 68020 reset from Egret (Port C bit 3).  MAME clears the CPU's HMMU
+    // in device_reset, which INPUT_LINE_RESET runs, so hmmu_24 drops back to
+    // 32-bit here too; the rest of the V8 keeps its state.
+    input cpu_reset,
 
     // CPU interface - full offset within $F26000-$F27FFF range
     input [12:0] addr,  // Offset 0x0000-0x1FFF
@@ -66,7 +70,8 @@ module pseudovia(
 
     // The LC's HMMU (tg68k.v HMMU_LC): Port B bit 3 low selects 24-bit
     // mode (MAME v8.cpp via2_pb_w).  Set only by a Port B write: MAME's
-    // HMMU starts disabled, 32-bit, while port_b resets to 0.
+    // HMMU starts disabled, 32-bit, while port_b resets to 0, and every
+    // Egret reset of the 68020 turns it off again (cpu_reset).
     output reg hmmu_24
 );
 
@@ -429,6 +434,8 @@ always @(posedge clk_sys) begin
             end
         end
     end
+    if (cpu_reset)
+        hmmu_24 <= 1'b0;
 end
 
 endmodule

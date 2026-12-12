@@ -290,7 +290,7 @@ module lcii_machine #(
   // capture; writes land once, at the strobe.  Once the ROM writes $01, the
   // V8's config follows it.
   pseudovia pvia (
-    .clk_sys(clk), .reset(!reset_n), .soft_rst(!reset_out_n),
+    .clk_sys(clk), .reset(!reset_n), .soft_rst(!reset_out_n), .cpu_reset(egret_reset_680x0),
     .addr(dev_addr), .data_in(dev_wdata), .data_out(pvia_rdata),
     .we(!dev_rw), .req(pvia_sel && (dev_rw || (dev_strobe && c16_en))),
     .vblank_irq(vblank_s), .slot_irq(1'b0), .asc_irq(asc_irq), .scsi_irq(1'b0), .scsi_drq(1'b0),

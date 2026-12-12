@@ -43,7 +43,7 @@ module tb_asc;
     .sample(sample), .irq(asc_irq));
 
   pseudovia pvia (
-    .clk_sys(clk), .reset(!reset_n), .soft_rst(1'b0),
+    .clk_sys(clk), .reset(!reset_n), .soft_rst(1'b0), .cpu_reset(1'b0),
     .addr(dev_addr), .data_in(dev_wdata), .data_out(pvia_rdata),
     .we(!dev_rw), .req(pvia_sel && (dev_rw || (dev_strobe && c16))),
     .vblank_irq(1'b0), .slot_irq(1'b0), .asc_irq(asc_irq), .scsi_irq(1'b0), .scsi_drq(1'b0),
