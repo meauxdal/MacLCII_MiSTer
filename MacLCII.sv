@@ -77,7 +77,7 @@ localparam CONF_STR = {
 	"SC1,HDAIMGVHD,HDD (SCSI ID 1);",
 `ifndef LCII_NO_CDROM
 	"-;",
-	"SC4,ISOTO*,CD-ROM (ID 3);",
+	"SC4,ISOTO*,CD-ROM (SCSI ID 3);",
 `endif
 	"-;",
 	"O[3:2],Memory,4 MB,6 MB,10 MB;",
@@ -93,6 +93,7 @@ localparam CONF_STR = {
 	"P3-;",
 	"P3SC2,NVR,PRAM image;",
 	"P3R[6],Clear PRAM and reset;",
+	"P2-;",
 	"P3R[5],Interrupt (NMI);",
 	"P3-;",
 	"P3O[14],Swap Alt/Win keys,No,Yes;",
