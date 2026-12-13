@@ -73,8 +73,8 @@ localparam CONF_STR = {
 	"MacLCII;;",
 	"S6,DSKIM*DC*,3.5 Floppy;",
 	"-;",
-	"SC0,HDAIMGVHD,SCSI disk (ID 0);",
-	"SC1,HDAIMGVHD,SCSI disk (ID 1);",
+	"SC0,HDAIMGVHD,HDD (SCSI ID 0);",
+	"SC1,HDAIMGVHD,HDD (SCSI ID 1);",
 `ifndef LCII_NO_CDROM
 	"-;",
 	"SC4,ISOTO*,CD-ROM (ID 3);",
@@ -82,6 +82,7 @@ localparam CONF_STR = {
 	"-;",
 	"O[3:2],Memory,4 MB,6 MB,10 MB;",
 	"-;",
+
 	"P2,Video;",
 	"P2O[10],Monitor,640x480,512x384;",
 	"P2O[8:7],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
