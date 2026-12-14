@@ -7,16 +7,13 @@ module pll (
 	output wire        outclk_1,
 	output wire        outclk_2,
 	output wire        outclk_3,
-	output wire        locked,
-	input  wire [63:0] reconfig_to_pll,
-	output wire [63:0] reconfig_from_pll
+	output wire        locked
 );
 
 	pll_0002 pll_inst (
 		.refclk(refclk), .rst(rst), .locked(locked),
 		.outclk_0(outclk_0), .outclk_1(outclk_1),
-		.outclk_2(outclk_2), .outclk_3(outclk_3),
-		.reconfig_to_pll(reconfig_to_pll), .reconfig_from_pll(reconfig_from_pll)
+		.outclk_2(outclk_2), .outclk_3(outclk_3)
 	);
 
 endmodule

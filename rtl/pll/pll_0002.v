@@ -7,13 +7,10 @@ module pll_0002 (
 	output wire        outclk_1,
 	output wire        outclk_2,
 	output wire        outclk_3,
-	output wire        locked,
-	input  wire [63:0] reconfig_to_pll,
-	output wire [63:0] reconfig_from_pll
+	output wire        locked
 );
 
-	// C3 starts at capture phase B. With the 940.032 MHz VCO used for
-	// this preset, adjusting C3 by 15 eighth-period steps selects phase A.
+	// Fixed capture A, 78 VCO eighth-periods (0.266 ns before clk_mem).
 	altera_pll #(
 		.fractional_vco_multiplier("true"),
 		.reference_clock_frequency("50.0 MHz"),
@@ -29,15 +26,14 @@ module pll_0002 (
 		.phase_shift2("1064 ps"),
 		.duty_cycle2(50),
 		.output_clock_frequency3("94.003200 MHz"),
-		.phase_shift3("8377 ps"),
+		.phase_shift3("10372 ps"),
 		.duty_cycle3(50),
 		.pll_type("General"),
-		.pll_subtype("Reconfigurable")
+		.pll_subtype("General")
 	) altera_pll_i (
 		.refclk(refclk), .rst(rst), .locked(locked),
 		.outclk({outclk_3, outclk_2, outclk_1, outclk_0}),
-		.fboutclk(), .fbclk(1'b0),
-		.reconfig_to_pll(reconfig_to_pll), .reconfig_from_pll(reconfig_from_pll)
+		.fboutclk(), .fbclk(1'b0)
 	);
 
 endmodule

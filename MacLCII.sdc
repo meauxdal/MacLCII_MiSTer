@@ -1,13 +1,6 @@
 derive_pll_clocks
 
-# C3 powers up at phase B. Training can move it 15 VCO phase steps
-# forward to A. Use the same divider and source as the derived C3 clock
-# so both phases are analyzed on the same routed clock tree.
-set capture_b {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}
-create_generated_clock -add -name sdram_capture_a -divide_by 10 -phase 351.0 \
-  -source [get_pins {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|vco0ph[0]}] \
-  [get_pins $capture_b]
-set_clock_groups -exclusive -group [get_clocks {sdram_capture_a}] -group [get_clocks $capture_b]
+# The PLL-derived C3 clock is the only capture phase (fixed A).
 derive_clock_uncertainty
 
 # core specific constraints (SE30_PLAN.md 3.2)
@@ -76,62 +69,16 @@ create_generated_clock -name sdram_clk -invert \
 set_input_delay  -clock sdram_clk -max 6.5 [get_ports {SDRAM_DQ[*]}]
 set_input_delay  -clock sdram_clk -min 2.5 [get_ports {SDRAM_DQ[*]}]
 
-# The read-data capture (plan 3.8 item 18, 4.11 item 8).  rtl/sdram.v
-# captures read data in one I/O-cell register per bit. Training selects
-# phase A (0.266 ns before clk_mem's edge) or B (2.261 ns before) by a
-# training read.  Why: a word is at the pin for about 6.6 ns, and the
-# point in that eye at which a fixed edge lands moves 3.9 ns between the
-# slow and fast timing corners, leaving less than a nanosecond in which
-# one edge is inside it at every corner; compile 6's single-corner "met"
-# hid -0.128 ns of hold at the fast -40C corner (4.11 item 8's table).
-# Two edges 2 ns apart cover the four corners: A the slow ones by at least
-# 1.40 ns, B the fast ones by at least 1.89 (item 18's experiment, whose
-# clock paths match the core's within 0.1 ns).
-#
-# STA sees both clocks reach dq_q through the select block and times the
-# capture under each.  The honest reading is that AT EVERY CORNER AT LEAST
-# ONE of the two is met, never that both are - by design one fails at each
-# corner - and only scripts/sta_corners.tcl can make that reading; the
-# compile flow's fitter and STA cannot, so for them the capture is cut:
-# the fitter would otherwise chase an impossible pair with the SDRAM_DQ
-# input delay chains (compile 6's had 1.5-2.5 ns of chain on those pins,
-# tuning one capture as far as it could go), and the flow's summary would
-# always say "not met".  The chains are pinned to zero in MacSE30.qsf, so
-# the capture's timing is the silicon's and the experiment's.  The
-# constraint itself, read by sta_corners.tcl (it sets sdram_time_capture
-# before read_sdc): from sdram_clk's rising edge (6.38 ns after clk_mem's)
-# the first rising edge of either capture clock is inside the same period
-# and the word is valid only from 10.5 ns after the launch, so the capture
-# edge is the SECOND one for both clocks: a two-cycle setup multicycle,
-# stating 14.63 ns from launch to capture for A and 12.63 for B.  NO hold
-# multicycle goes with it, unlike the xs_* credit above: the default hold
-# check that a setup multicycle of 2 brings - the same launch edge against
-# the capture edge one period earlier, 3.99 ns for A and 1.99 for B - is
-# exactly the physical requirement that the NEXT word (launched a period
-# later) must not reach the register before the capture edge, and the STA
-# must check it.
-if {[info exists ::sdram_time_capture]} {
-  set_multicycle_path -setup -end 2 -from [get_clocks {sdram_clk}] -to [get_keepers {*|sdram:sdram|dq_q[*]}]
-} else {
-  set_false_path -from [get_clocks {sdram_clk}] -to [get_keepers {*|sdram:sdram|dq_q[*]}]
-}
-
-# The two capture clocks never run the same register at the same time -
-# the select block passes one or the other - but STA sees both reach dq_q
-# and dq_w and would time the phantom crossings between them (dq_q on B to
-# dq_w on A: a 2 ns relationship on a 6 ns path).  Exclusive groups cut
-# exactly those; a clock in no group (sdram_clk, clk_mem) stays related to
-# both, so the capture and the dq_w -> dq_m crossing are still timed.
-set_false_path -to [get_keepers {*|capture_phase|select_meta *|capture_phase|phase_meta *|capture_phase|stable_meta}]
+# Fixed A samples 0.266 ns before clk_mem. The first edge after the
+# SDRAM launch is only 3.99 ns later, so capture on the second (14.63 ns).
+# Keep the default hold check against the preceding capture edge.
+set_multicycle_path -setup -end 2 -from [get_clocks {sdram_clk}] -to [get_keepers {*|sdram:sdram|dq_q[*]}]
 
 # From dq_q onward (rtl/sdram.v's timeline) every path is an ordinary
 # single-cycle one and takes no credit: dq_q -> dq_w on the capture clock
 # (a full period for the cell-to-fabric path, which is most of one at the
-# slow corner); dq_w -> dq_m on clk_mem's FALLING edge, 5.6 ns from A's
-# edge and 7.6 from B's; dq_m -> cpu_rdata and the training compare, half
-# a period.  This is what the falling-edge stage buys: the two capture
-# edges straddle nothing, so no consumer path needs a multicycle with a
-# short hold check behind it.
+# slow corner); dq_w -> dq_m on clk_mem's falling edge, 5.6 ns from A.
+# dq_m -> cpu_rdata and the training compare have half a period.
 
 # FPGA -> chip (address, command, write data, byte masks)
 set SDRAM_OUT [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQ[*] SDRAM_DQMH SDRAM_DQML SDRAM_nCAS SDRAM_nRAS SDRAM_nWE SDRAM_nCS SDRAM_CKE}]
