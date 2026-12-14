@@ -507,6 +507,13 @@ wire [24:0] mem_addr;
 wire  [3:0] mem_be;
 wire [31:0] mem_wdata, mem_rdata;
 
+`ifdef MACLCII_IIE
+wire        iie_req, iie_we, iie_ack;
+wire [22:0] iie_addr;
+wire  [3:0] iie_be;
+wire [31:0] iie_wdata, iie_rdata;
+`endif
+
 sdram sdram
 (
 	// Keep the training workload but run every pass at the same phase.
@@ -517,7 +524,12 @@ sdram sdram
 	.cpu_be(mem_be), .cpu_wdata(mem_wdata), .cpu_rdata(mem_rdata), .cpu_ack(mem_ack),
 	.dl_req(dl_req), .dl_addr(dl_addr), .dl_data(dl_data), .dl_ack(dl_ack),
 	.dk_req(dk_req), .dk_we(dk_we), .dk_addr(dk_addr), .dk_wdata(dk_wdata), .dk_rdata(dk_rdata), .dk_ack(dk_ack),
+`ifdef MACLCII_IIE
+	.vr_req(iie_req), .vr_we(iie_we), .vr_addr(iie_addr), .vr_be(iie_be),
+	.vr_wdata(iie_wdata), .vr_rdata(iie_rdata), .vr_ack(iie_ack),
+`else
 	.vr_req(1'b0), .vr_we(1'b0), .vr_addr(23'd0), .vr_be(4'd0), .vr_wdata(32'd0), .vr_rdata(), .vr_ack(),
+`endif
 	.raw_req(1'b0), .raw_ctl(64'd0), .raw_addr(24'd0), .raw_chip(1'b0), .raw_ack(),
 	.dbg_dqm_force(1'b0), .dbg_wr(),
 	.sd_clk(SDRAM_CLK), .sd_cke(SDRAM_CKE), .sd_addr(SDRAM_A), .sd_ba(SDRAM_BA), .sd_dq(SDRAM_DQ),
@@ -537,6 +549,10 @@ lcii_machine #(.CDROM_EN(CDROM_EN)) machine
 	.clk(clk_sys), .clk_k(1'b0), .phi1(phi1), .phi2(phi2), .reset_n(machine_reset_n), .simm_size(simm_size),
 	.mem_start(mem_start), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
 	.mem_be(mem_be), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
+`ifdef MACLCII_IIE
+	.iie_ready(lock_s[1] && sdram_ready), .iie_req(iie_req), .iie_we(iie_we),
+	.iie_addr(iie_addr), .iie_be(iie_be), .iie_wdata(iie_wdata), .iie_rdata(iie_rdata), .iie_ack(iie_ack),
+`endif
 	.nmi_n(nmi_cnt == 0), .pace_en(1'b1), .monitor_id(monitor_id),
 	.ps2_key(ps2_key_m), .ps2_mouse(ps2_mouse), .osd_chord(3'b000), .capslock(), .timestamp(TIMESTAMP),
 	.pram_h_we(pram_h_we), .pram_h_addr(pram_h_addr), .pram_h_wdata(pram_h_wdata), .pram_h_raddr(pram_h_raddr),

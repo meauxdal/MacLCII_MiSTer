@@ -29,6 +29,15 @@ port.
 - **Input:** Keyboard and mouse go through ADB. **Swap Alt/Win keys** makes
   Alt send Option and the Windows key send Command.
 
+## Experimental Apple IIe Card
+
+Run `git submodule update --init --recursive` before opening the project.
+The fixed-phase diagnostic leaves the card off. Defining `MACLCII_IIE`
+in Quartus enables the PDS register and memory path. The card uses the
+spare SDRAM longword port at byte addresses $01600000 through $0163FFFF.
+External IIe drives and the LC overlay are disconnected. The system
+simulation still models the base machine only.
+
 ## Building and testing
 
 Open `MacLCII.qpf` in Intel Quartus 17.0.2 Lite. Quartus places a successful

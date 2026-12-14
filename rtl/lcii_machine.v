@@ -64,6 +64,16 @@ module lcii_machine #(
   input  [31:0] mem_rdata,
   input         mem_ack,
 
+`ifdef MACLCII_IIE
+  input         iie_ready,
+  output        iie_req, iie_we,
+  output [22:0] iie_addr,
+  output  [3:0] iie_be,
+  output [31:0] iie_wdata,
+  input  [31:0] iie_rdata,
+  input         iie_ack,
+`endif
+
   // the programmer's switch
   input         nmi_n,
   input         pace_en,
@@ -202,11 +212,35 @@ module lcii_machine #(
   wire  [7:0] pvia_vcfg;
   reg         vbl_meta, vblank_s;
 
+  wire [31:0] v8_din;
+  wire  [1:0] v8_dsack_n;
+  wire        v8_berr;
+`ifdef MACLCII_IIE
+  wire        iie_claim, iie_error, iie_dtack_n;
+  wire [15:0] iie_data;
+  lcii_iie_binding iie (
+    .clk(clk), .memory_ready(iie_ready), .host_reset(!cpu_reset_n || !reset_out_n),
+    .cpu_addr(cpu_addr), .cpu_fc(cpu_fc), .cpu_siz(cpu_siz), .cpu_dout(cpu_dout),
+    .cpu_as_n(cpu_as_n), .cpu_ds_n(cpu_ds_n), .cpu_rw_n(cpu_rw_n),
+    .claim(iie_claim), .dtack_n(iie_dtack_n), .read_data(iie_data), .error(iie_error),
+    .vr_req(iie_req), .vr_we(iie_we), .vr_addr(iie_addr), .vr_be(iie_be),
+    .vr_wdata(iie_wdata), .vr_rdata(iie_rdata), .vr_ack(iie_ack));
+
+  // All card aliases lie outside V8 memory and devices. Retain its bus timeout.
+  assign cpu_din = iie_claim ? {iie_data, iie_data} : v8_din;
+  assign dsack_n = iie_claim ? {iie_dtack_n, 1'b1} : v8_dsack_n;
+  assign berr = v8_berr || iie_error;
+`else
+  assign cpu_din = v8_din;
+  assign dsack_n = v8_dsack_n;
+  assign berr = v8_berr;
+`endif
+
   v8 v8 (
     .clk(clk), .c16_en(c16_en), .reset_n(reset_n),
     .cpu_addr(cpu_addr), .cpu_as_n(cpu_as_n), .cpu_rw_n(cpu_rw_n), .cpu_fc(cpu_fc),
-    .cpu_siz(cpu_siz), .cpu_dout(cpu_dout), .cpu_din(cpu_din),
-    .dsack_n(dsack_n), .berr(berr), .ipl_n(ipl_n),
+    .cpu_siz(cpu_siz), .cpu_dout(cpu_dout), .cpu_din(v8_din),
+    .dsack_n(v8_dsack_n), .berr(v8_berr), .ipl_n(ipl_n),
     .mem_early(mem_early), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),
     .mem_be(mem_be), .mem_wdata(mem_wdata), .mem_rdata(mem_rdata), .mem_ack(mem_ack),
     .vram_we(vram_we), .vram_waddr(vram_waddr), .vram_be(vram_be), .vram_wdata(vram_wdata),

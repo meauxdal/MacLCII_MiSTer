@@ -29,5 +29,7 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/v8_asc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/ariel.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/v8_video.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/vram_ddr3.sv
+set_global_assignment -name QIP_FILE rtl/Apple-IIe-Card/Apple-IIe-Card.qip
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/lcii_iie_binding.sv
 set_global_assignment -name SDC_FILE MacLCII.sdc
 set_global_assignment -name SYSTEMVERILOG_FILE MacLCII.sv
