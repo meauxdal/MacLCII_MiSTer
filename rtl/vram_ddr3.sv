@@ -282,6 +282,9 @@ reg  [7:0] dma_rx = 8'd0;        // beats still due for the burst in flight
 reg [63:0] bb_data [0:GB-1];
 reg  [7:0] bb_be   [0:GB-1];
 reg [15:0] bb_beat0 = 16'd0;
+// The last accepted beat is the tail on both merges and appends. Keep
+// the address off the count -> adder -> compare -> byte-enable path.
+reg [15:0] bb_last = 16'd0;
 reg  [3:0] bb_n = 4'd0;          // beats gathered
 reg  [2:0] wr_i = 3'd0;          // beat being written
 
@@ -291,7 +294,6 @@ wire [15:0] e_data  = wq_q[33:18];
 wire  [1:0] e_be2   = wq_q[35:34];
 wire [15:0] e_beat  = e_addr[17:2];
 wire  [7:0] e_be    = {6'd0, e_be2} << (2 * e_addr[1:0]);
-wire [15:0] bb_last = bb_beat0 + {12'd0, bb_n} - 16'd1;
 wire        e_merge  = (bb_n != 4'd0) && (e_beat == bb_last);
 wire        e_append = (bb_n != 4'd0) && (bb_n != 4'(GB)) && (e_beat == bb_last + 16'd1);
 wire        e_fits   = (bb_n == 4'd0) || e_merge || e_append;
@@ -319,7 +321,7 @@ always @(*) begin
              !(dma_pend && !last_dma && bb_n == 4'd0);
 end
 
-integer gi;
+integer gi, slot;
 always @(posedge clk_mem) begin
     lc_we <= 8'h00;
 
@@ -347,13 +349,13 @@ always @(posedge clk_mem) begin
                 else          begin sbase0 <= req_first; slen0 <= req_beats; end
             end
         end else if (wq_pop) begin
+            bb_last <= e_beat;
             if (bb_n == 4'd0) bb_beat0 <= e_beat;
-            if (!e_merge) begin
-                bb_n          <= bb_n + 4'd1;
-                bb_be[e_slot] <= e_be;
-            end else begin
-                bb_be[e_slot] <= bb_be[e_slot] | e_be;
-            end
+            if (!e_merge) bb_n <= bb_n + 4'd1;
+            // Merge locally without reading the mask through a slot mux.
+            for (slot = 0; slot < GB; slot = slot + 1)
+                if (e_slot == slot[2:0])
+                    bb_be[slot] <= e_merge ? (bb_be[slot] | e_be) : e_be;
             for (gi = 0; gi < 4; gi = gi + 1)
                 if (e_addr[1:0] == gi[1:0]) begin
                     if (e_be2[0]) bb_data[e_slot][16*gi +: 8]     <= e_data[7:0];

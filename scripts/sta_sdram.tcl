@@ -9,10 +9,17 @@ set dq_w [get_keepers {*|sdram:sdram|dq_w[*]}]
 set dq_m [get_keepers {*|sdram:sdram|dq_m[*]}]
 set outputs [get_ports {SDRAM_A[*] SDRAM_BA[*] SDRAM_DQ[*] SDRAM_DQMH SDRAM_DQML SDRAM_nCAS SDRAM_nRAS SDRAM_nWE SDRAM_nCS SDRAM_CKE}]
 set capture_clocks [list A {emu|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]
-set vco_clk [get_clocks {emu|pll|pll_inst|altera_pll_i|general[0].gpll~FRACTIONAL_PLL|vcoph[0]}]
 update_timing_netlist
-if {[get_collection_size $vco_clk] != 1 || abs([get_clock_info -period $vco_clk] - 1.064) > 0.005} {
-    error "Expected a 940.032 MHz SDRAM PLL VCO"
+# Fixed A needs no dynamic phase steps. Quartus can halve the VCO and
+# counter divisors together, so check the actual clocks at the consumers.
+foreach {index period rise} {0 31.914 0.0  1 10.638 0.0  2 10.638 1.064  3 10.638 10.372} {
+    set name [format {emu|pll|pll_inst|altera_pll_i|general[%d].gpll~PLL_OUTPUT_COUNTER|divclk} $index]
+    set ck [get_clocks $name]
+    if {[get_collection_size $ck] != 1 ||
+        abs([get_clock_info -period $ck] - $period) > 0.03 ||
+        abs([lindex [get_clock_info -waveform $ck] 0] - $rise) > 0.03} {
+        error "Expected C$index period $period ns and rising edge $rise ns for fixed A"
+    }
 }
 
 proc sdram_slacks {args} {
@@ -39,9 +46,6 @@ foreach corner [get_available_operating_conditions] {
     set best_capture -Inf
     foreach {phase name} $capture_clocks {
         set ck [get_clocks $name]
-        if {[get_collection_size $ck] != 1 || abs([lindex [get_clock_info -waveform $ck] 0] - 10.372) > 0.03} {
-            error "Expected fixed capture A on C3. Check that the fitted database is current."
-        }
         set input [sdram_slacks -from $dq_in -to $dq_q -to_clock $ck]
         set pipeline [sdram_slacks -from $dq_q -to $dq_w -to_clock $ck]
         set crossing [sdram_slacks -from $dq_w -to $dq_m -from_clock $ck]

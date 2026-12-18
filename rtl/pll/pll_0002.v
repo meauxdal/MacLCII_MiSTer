@@ -10,7 +10,7 @@ module pll_0002 (
 	output wire        locked
 );
 
-	// Fixed capture A, 78 VCO eighth-periods (0.266 ns before clk_mem).
+	// Fixed capture A, 0.266 ns before clk_mem.
 	altera_pll #(
 		.fractional_vco_multiplier("true"),
 		.reference_clock_frequency("50.0 MHz"),
