@@ -169,7 +169,9 @@ end
 // pix_en-registered hsync/hblank/vblank OUTPUTS below are already +2 clk_sys
 // from the h_count grid = the same total delay as the fixed RGB path, so they
 // stay as-is.
-wire de_raw = (h_count < h_active) && (v_count < v_active);
+// Reset parks the raster at (0,0) throughout ROM loading and PLL changes.
+// Without blanking, MiSTer sees one continuous active line until release.
+wire de_raw = !reset && (h_count < h_active) && (v_count < v_active);
 
 // Sync/blank outputs: TWO ungated register stages = +2 clk from the h_count
 // grid — the same total delay as the RGB path (de_raw -> de_d1 -> de), in BOTH
@@ -178,9 +180,9 @@ wire de_raw = (h_count < h_active) && (v_count < v_active);
 // RGB path by one pixel.)
 reg hsync_p1, vsync_p1, hblank_p1, vblank_p1;
 always @(posedge clk_sys) begin
-    hsync_p1  <= (h_count >= h_sync_start && h_count < h_sync_end);
-    vsync_p1  <= (v_count >= v_sync_start && v_count < v_sync_end);
-    hblank_p1 <= (h_count >= h_active);
+    hsync_p1  <= !reset && (h_count >= h_sync_start && h_count < h_sync_end);
+    vsync_p1  <= !reset && (v_count >= v_sync_start && v_count < v_sync_end);
+    hblank_p1 <= reset || (h_count >= h_active);
     vblank_p1 <= (v_count >= v_active);
     hsync  <= hsync_p1;
     vsync  <= vsync_p1;
@@ -428,8 +430,8 @@ reg gray_d1;
 
 always @(posedge clk_sys) begin
     de_d1         <= de_raw;
-    line_d1       <= !reset && de_raw && h_count == 0;
-    frame_d1      <= !reset && de_raw && h_count == 0 && v_count == 0;
+    line_d1       <= de_raw && h_count == 0;
+    frame_d1      <= de_raw && h_count == 0 && v_count == 0;
     // Unsupported 640x870 portrait mode: zero geometry prevents truncation
     // into a supported capture. Native counters and output remain unchanged.
     width_d1      <= monid_v == 4'h1 ? 10'd0 : h_active[9:0];

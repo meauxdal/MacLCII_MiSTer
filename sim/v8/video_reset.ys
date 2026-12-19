@@ -1,0 +1,19 @@
+# Run from the repository root with yosys -s sim/v8/video_reset.ys
+# Keep only the timing cone. The pixel line buffer is irrelevant here.
+read_verilog -sv rtl/v8_video.sv
+hierarchy -top v8_video
+proc
+delete -output o:vga_* o:palette_addr o:words_per_line o:vram_raddr o:fetch_base o:native_width o:native_height
+opt_clean
+memory_collect
+opt_clean
+
+# Two pipeline stages after reset assertion, independent of prior raster phase.
+sat -verify -seq 3 -set reset 1 -set pix_ce 1 -prove-skip 2 -prove de 0 -prove hblank 1 -prove hsync 0 -prove vsync 0
+
+# Release at step 4. Pixel zero and the frame marker must coincide at step 6.
+sat -verify -seq 6 -set reset 0 -set-at 1 reset 1 -set-at 2 reset 1 -set-at 3 reset 1 -set pix_ce 1 -prove-skip 5 -prove de 1 -prove hblank 0 -prove native_frame_start 1
+
+# VGA line zero is exactly 640 active clocks (steps 6 through 645).
+sat -verify -seq 645 -set reset 0 -set-at 1 reset 1 -set-at 2 reset 1 -set-at 3 reset 1 -set pix_ce 1 -set monitor_id 6 -set iie_mode 0 -prove-skip 5 -prove de 1 -prove hsync 0 -prove vsync 0
+sat -verify -seq 646 -set reset 0 -set-at 1 reset 1 -set-at 2 reset 1 -set-at 3 reset 1 -set pix_ce 1 -set monitor_id 6 -set iie_mode 0 -prove-skip 645 -prove de 0 -prove hblank 1
