@@ -136,10 +136,12 @@ module lcii_machine #(
   output        dbg_berr,
   output        dbg_halted,
   output        dbg_cpu_reset_n,
-  output        dbg_asc_write,
+  output        dbg_ariel_written,
+  output        dbg_visible_write,
   output signed [15:0] audio,          // the ASC, mono
 
   // video
+  input   [1:0] video_diag,
   input         clk_pix,               // the monitor's dot clock
   input         pix_hold,              // async: hold scanout (pixel PLL unlocked or retuning)
   output        hsync,
@@ -335,7 +337,6 @@ module lcii_machine #(
     .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set), .hmmu_24(pvia_hmmu_24));
 
   // ------------------------------------------------------------- ASC
-  assign dbg_asc_write = asc_sel && dev_strobe && c16_en && !dev_rw;
   v8_asc asc (
     .clk(clk), .reset(!via_reset_n),
     .cs(asc_sel), .addr(dev_addr[11:0]), .data_in(dev_wdata), .data_out(asc_rdata),
@@ -355,7 +356,7 @@ module lcii_machine #(
     .reg_addr(dev_addr[11:1]), .uds_n(dev_addr[0]), .lds_n(!dev_addr[0]),
     .data_in(dev_wdata), .data_out(ariel_rdata),
     .we(!dev_rw), .req(ariel_sel), .mem_latch(dev_rw || (dev_strobe && c16_en)), .cpu_as_n(!ariel_sel),
-    .pixel_index(ariel_index), .rgb_out(ariel_rgb), .ariel_written());
+    .pixel_index(ariel_index), .rgb_out(ariel_rgb), .ariel_written(dbg_ariel_written));
 
   // ----------------------------------------------------------- video
   reg         vid_meta = 1'b1, vid_reset = 1'b1;
@@ -376,7 +377,9 @@ module lcii_machine #(
   v8_video video (
     .clk_sys(clk_pix), .clk8_en_p(1'b0), .pix_ce(1'b1), .reset(vid_reset),
     .video_mode(pvia_vcfg[2:0]), .monitor_id(monitor_id), .iie_mode(pvia_cfg[0]),
-    .test_bypass_vram(1'b0), .test_pattern_sel(2'b00),
+    // 01: grayscale checker, 10: raw indices, 11: palette ramp.
+    .test_bypass_vram(video_diag[0]), .test_pattern_sel({!video_diag[1], 1'b0}),
+    .test_gray(^video_diag),
     .hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank),
     .vga_r(vga_r), .vga_g(vga_g), .vga_b(vga_b), .de(de), .ce_pix(ce_pix),
     .native_line_start(), .native_frame_start(), .native_width(), .native_height(),
@@ -390,6 +393,7 @@ module lcii_machine #(
   wire  [8:0] vram_col  = vram_waddr[8:0];
   wire [19:0] vram_pack = vram_line * words_per_line + {11'd0, vram_col};
   wire        vram_vis  = {2'b00, vram_col} < words_per_line;
+  assign dbg_visible_write = vram_we && vram_vis;
 
   vram_ddr3 vram (
     .clk_sys(clk), .cpu_addr(vram_pack[17:0]), .cpu_din(vram_wdata), .cpu_be(vram_be),

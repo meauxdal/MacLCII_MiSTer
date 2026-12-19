@@ -87,6 +87,7 @@ localparam CONF_STR = {
 	"P2O[10],Monitor,640x480,512x384;",
 	"P2O[8:7],Aspect ratio,Original,Full Screen,[ARC1],[ARC2];",
 	"P2O[13:12],Scale,Normal,V-Integer,Narrower HV-Integer,Wider HV-Integer;",
+	"P2O[16:15],Display,Mac,Checker,Raw pixels,Palette;",
 
 	"P3,Advanced;",
 	"P3F0,ROM,Load ROM;",
@@ -110,10 +111,10 @@ localparam CONF_STR = {
 	"h8P4-,ROM read acknowledged;",
 	"h9P4-,Stock ROM header OK;",
 	"hAP4-,Reset PC OK;",
-	"hFP4-,ROM entry read;",
-	"hBP4-,Memory write acknowledged;",
-	"hCP4-,Sound chip written;",
 	"hEP4-,Nonzero audio seen;",
+	"hFP4-,ROM $3E10 fetch;",
+	"hCP4-,Ariel written;",
+	"hBP4-,VRAM copy write seen;",
 	"hDP4-,CPU halt seen;",
 
 	"-;",
@@ -525,7 +526,8 @@ wire [24:0] mem_addr;
 wire  [3:0] mem_be;
 wire [31:0] mem_wdata, mem_rdata;
 wire [1:0] cap_ok;
-wire cpu_released, cpu_halted, asc_write;
+wire cpu_released, cpu_halted, ariel_written, visible_write;
+wire [2:0] cpu_fc;
 
 // Download and training survive an OSD reset. Both training passes run at A.
 reg rom_last = 0;
@@ -540,7 +542,7 @@ end
 // before comparing so the comparators stay off the memory clock crossing.
 reg [1:0] vector_read;
 reg [31:0] vector_data;
-reg header_ok, pc_ok, rom_read, entry_read, write_seen, sound_seen, audio_seen, halt_seen;
+reg header_ok, pc_ok, rom_read, post_read, vram_seen, audio_seen, halt_seen;
 always @(posedge clk_sys) begin
 	vector_data <= mem_rdata;
 	if (!machine_reset_n) begin
@@ -548,29 +550,27 @@ always @(posedge clk_sys) begin
 		header_ok <= 0;
 		pc_ok <= 0;
 		rom_read <= 0;
-		entry_read <= 0;
-		write_seen <= 0;
-		sound_seen <= 0;
+		post_read <= 0;
+		vram_seen <= 0;
 		audio_seen <= 0;
 		halt_seen <= 0;
 	end else begin
 		vector_read <= 0;
-		if (phi1 && cpu_released && mem_req && mem_ack) begin
-			if (mem_we) write_seen <= 1;
-			else if (mem_addr[24:17] == 8'h30) begin
-				rom_read <= 1;
-				if (mem_addr == 25'h60000A) entry_read <= 1; // longword containing $2A
-				vector_read <= {mem_addr == 25'h600001, mem_addr == 25'h600000};
-			end
+		if (phi1 && cpu_released && mem_req && mem_ack && !mem_we && mem_addr[24:17] == 8'h30) begin
+			rom_read <= 1;
+			// Count program fetches at ROM offset $3E10 on the normal
+			// post-chime path. Exclude data reads during the ROM checksum.
+			if (cpu_fc[1:0] == 2'b10 && mem_addr == 25'h600F84) post_read <= 1;
+			vector_read <= {mem_addr == 25'h600001, mem_addr == 25'h600000};
 		end
 		if (vector_read[0] && vector_data == 32'h35C28F5F) header_ok <= 1;
 		if (vector_read[1] && vector_data == 32'h0000002A) pc_ok <= 1;
-		if (asc_write) sound_seen <= 1;
+		if (visible_write) vram_seen <= 1;
 		if (|asc_audio) audio_seen <= 1;
 		if (cpu_released && cpu_halted) halt_seen <= 1;
 	end
 end
-assign menumask[15:1] = {entry_read, audio_seen, halt_seen, sound_seen, write_seen, pc_ok, header_ok,
+assign menumask[15:1] = {post_read, audio_seen, halt_seen, ariel_written, vram_seen, pc_ok, header_ok,
 	rom_read, cpu_released, machine_reset_n, pram_ready, sdram_ready && (&cap_ok),
 	sdram_ready, rom_last, rom_loaded};
 
@@ -635,8 +635,9 @@ lcii_machine #(.CDROM_EN(CDROM_EN)) machine
 	.scsi_sd_buff_addr(sd_buff_addr), .scsi_sd_buff_dout(sd_buff_dout), .scsi_sd_buff_din(scsi_sd_buff_din),
 	.scsi_sd_buff_wr(sd_buff_wr),
 	.scc_port_in(6'b110_110), .scc_port_out(),   // both serial ports empty
-	.dbg_addr(), .dbg_fc(), .dbg_as_n(), .dbg_berr(), .dbg_halted(cpu_halted),
-	.dbg_cpu_reset_n(cpu_released), .dbg_asc_write(asc_write),
+	.dbg_addr(), .dbg_fc(cpu_fc), .dbg_as_n(), .dbg_berr(), .dbg_halted(cpu_halted),
+	.dbg_cpu_reset_n(cpu_released), .dbg_ariel_written(ariel_written), .dbg_visible_write(visible_write),
+	.video_diag(status[16:15]),
 	.audio(asc_audio), .reset_out_n(), .dbg_regs(),
 	.clk_pix(clk_vid), .pix_hold(!pll_video_locked || pix_quiet),
 	.hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de), .ce_pix(ce_pix),

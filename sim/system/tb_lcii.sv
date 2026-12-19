@@ -73,7 +73,7 @@ module tb_lcii;
     .scsi_sd_buff_dout(scsi_buf_data), .scsi_sd_buff_din(), .scsi_sd_buff_wr(scsi_buf_wr),
     .scc_port_in(6'b110_110), .scc_port_out(),
     .dbg_addr(), .dbg_fc(), .dbg_as_n(), .dbg_berr(), .dbg_halted(),
-    .dbg_cpu_reset_n(), .dbg_asc_write(),
+    .dbg_cpu_reset_n(), .dbg_ariel_written(), .dbg_visible_write(), .video_diag(2'b00),
     .audio(), .reset_out_n(), .dbg_regs(),
     .clk_pix(clk_pix), .pix_hold(1'b0),
     .hsync(), .vsync(), .hblank(), .vblank(), .de(), .ce_pix(),

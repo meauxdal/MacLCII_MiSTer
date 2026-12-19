@@ -25,6 +25,7 @@ module v8_video(
 
     // Test/diagnostic controls
     input        test_bypass_vram,  // 1 = ignore VRAM, generate synthetic pattern
+    input        test_gray,         // show indices directly without Ariel
     input [1:0]  test_pattern_sel,  // 0=hbar, 1=vbar, 2=checker, 3=h^v xor
 
     output reg hsync,
@@ -70,12 +71,14 @@ reg [2:0] vmode_meta, vmode_v;
 reg [3:0] monid_meta, monid_v;
 reg       iie_meta,   iie_v;
 reg       tbyp_meta,  tbyp_v;
+reg       gray_meta,  gray_v;
 reg [1:0] tsel_meta,  tsel_v;
 always @(posedge clk_sys) begin
     vmode_meta <= video_mode;       vmode_v <= vmode_meta;
     monid_meta <= monitor_id;       monid_v <= monid_meta;
     iie_meta   <= iie_mode;         iie_v   <= iie_meta;
     tbyp_meta  <= test_bypass_vram; tbyp_v  <= tbyp_meta;
+    gray_meta  <= test_gray;        gray_v  <= gray_meta;
     tsel_meta  <= test_pattern_sel; tsel_v  <= tsel_meta;
 end
 // IIe mode is 4bpp only; the depth field Startup bumps by one is not a depth there.
@@ -420,6 +423,8 @@ reg [9:0] width_d1;
 reg [8:0] height_d1;
 reg [2:0]  video_mode_d1;
 reg [15:0] video_data_d1;
+reg [7:0] index_d1;
+reg gray_d1;
 
 always @(posedge clk_sys) begin
     de_d1         <= de_raw;
@@ -429,7 +434,11 @@ always @(posedge clk_sys) begin
     // into a supported capture. Native counters and output remain unchanged.
     width_d1      <= monid_v == 4'h1 ? 10'd0 : h_active[9:0];
     height_d1     <= monid_v == 4'h1 ? 9'd0 : v_active[8:0];
-    video_mode_d1 <= vmode_eff;
+    // Synthetic patterns use indices even in direct color. Delay the raw
+    // index by the same cycle as Ariel's synchronous palette read.
+    video_mode_d1 <= tbyp_v ? 3'd3 : vmode_eff;
+    index_d1 <= pixel_index;
+    gray_d1 <= gray_v;
     // Match the palette address's h_count pixel. The former video_data
     // register loaded on this edge, supplying the PREVIOUS word here.
     // In direct color every pixel loads a word, so that was a one-pixel
@@ -449,6 +458,8 @@ always @(posedge clk_sys) begin
             vga_r <= {video_data_d1[14:10], 3'b000};
             vga_g <= {video_data_d1[9:5],   3'b000};
             vga_b <= {video_data_d1[4:0],   3'b000};
+        end else if (gray_d1) begin
+            {vga_r, vga_g, vga_b} <= {3{index_d1}};
         end else begin
             // Palette Lookup
             vga_r <= palette_data[23:16];
