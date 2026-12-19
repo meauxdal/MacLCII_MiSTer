@@ -135,6 +135,8 @@ module lcii_machine #(
   output        dbg_as_n,
   output        dbg_berr,
   output        dbg_halted,
+  output        dbg_cpu_reset_n,
+  output        dbg_asc_write,
   output signed [15:0] audio,          // the ASC, mono
 
   // video
@@ -191,6 +193,7 @@ module lcii_machine #(
 
   assign dbg_addr = cpu_addr;  assign dbg_fc = cpu_fc;  assign dbg_as_n = cpu_as_n;
   assign dbg_berr = berr;      assign dbg_halted = halted;
+  assign dbg_cpu_reset_n = cpu_reset_n;
 
   // --------------------------------------------------------------- V8
   wire        mem_early;
@@ -332,6 +335,7 @@ module lcii_machine #(
     .ram_config_out(pvia_cfg), .ram_configured(pvia_cfg_set), .hmmu_24(pvia_hmmu_24));
 
   // ------------------------------------------------------------- ASC
+  assign dbg_asc_write = asc_sel && dev_strobe && c16_en && !dev_rw;
   v8_asc asc (
     .clk(clk), .reset(!via_reset_n),
     .cs(asc_sel), .addr(dev_addr[11:0]), .data_in(dev_wdata), .data_out(asc_rdata),

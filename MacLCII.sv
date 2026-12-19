@@ -98,6 +98,24 @@ localparam CONF_STR = {
 	"P3-;",
 	"P3O[14],Swap Alt/Win keys,No,Yes;",
 
+	"P4,Boot status;",
+	"H1P4-,Waiting for ROM;",
+	"h1P4-,ROM download seen;",
+	"h2P4-,Last ROM word accepted;",
+	"h3P4-,SDRAM ready;",
+	"h4P4-,SDRAM chip 0 trained OK;",
+	"h5P4-,PRAM ready;",
+	"h6P4-,Board reset released;",
+	"h7P4-,CPU reset released;",
+	"h8P4-,ROM read acknowledged;",
+	"h9P4-,Stock ROM header OK;",
+	"hAP4-,Reset PC OK;",
+	"hFP4-,ROM entry read;",
+	"hBP4-,Memory write acknowledged;",
+	"hCP4-,Sound chip written;",
+	"hEP4-,Nonzero audio seen;",
+	"hDP4-,CPU halt seen;",
+
 	"-;",
 	"h0-,Changes pending;",
 	"R[0],Apply and reset;",
@@ -342,7 +360,7 @@ always @(posedge clk_sys) if (!machine_reset_n) begin
 	monitor_id  <= status[10] ? 4'h2 : 4'h6;   // 12" RGB : 640x480
 	cfg_latched <= {status[10], status[3:2]};
 end
-assign menumask = {15'd0, cfg_latched != {status[10], status[3:2]}};
+assign menumask[0] = cfg_latched != {status[10], status[3:2]};
 
 // The programmer's switch: the OSD's "Interrupt" holds NMI for ~2 ms
 // (IPL 7 is edge-triggered on the 68030).
@@ -506,6 +524,55 @@ wire        mem_start, mem_req, mem_we, mem_ack;
 wire [24:0] mem_addr;
 wire  [3:0] mem_be;
 wire [31:0] mem_wdata, mem_rdata;
+wire [1:0] cap_ok;
+wire cpu_released, cpu_halted, asc_write;
+
+// Download and training survive an OSD reset. Both training passes run at A.
+reg rom_last = 0;
+always @(posedge clk_sys) begin
+	if (ioctl_wr && ioctl_download && ioctl_index[7:0] == 0 && ioctl_addr == 0)
+		rom_last <= 0;
+	else if (dl_req && dl_ack && dl_addr == 24'hC3FFFF)
+		rom_last <= 1;
+end
+
+// Observe the same acknowledged longwords as V8. Register the sample
+// before comparing so the comparators stay off the memory clock crossing.
+reg [1:0] vector_read;
+reg [31:0] vector_data;
+reg header_ok, pc_ok, rom_read, entry_read, write_seen, sound_seen, audio_seen, halt_seen;
+always @(posedge clk_sys) begin
+	vector_data <= mem_rdata;
+	if (!machine_reset_n) begin
+		vector_read <= 0;
+		header_ok <= 0;
+		pc_ok <= 0;
+		rom_read <= 0;
+		entry_read <= 0;
+		write_seen <= 0;
+		sound_seen <= 0;
+		audio_seen <= 0;
+		halt_seen <= 0;
+	end else begin
+		vector_read <= 0;
+		if (phi1 && cpu_released && mem_req && mem_ack) begin
+			if (mem_we) write_seen <= 1;
+			else if (mem_addr[24:17] == 8'h30) begin
+				rom_read <= 1;
+				if (mem_addr == 25'h60000A) entry_read <= 1; // longword containing $2A
+				vector_read <= {mem_addr == 25'h600001, mem_addr == 25'h600000};
+			end
+		end
+		if (vector_read[0] && vector_data == 32'h35C28F5F) header_ok <= 1;
+		if (vector_read[1] && vector_data == 32'h0000002A) pc_ok <= 1;
+		if (asc_write) sound_seen <= 1;
+		if (|asc_audio) audio_seen <= 1;
+		if (cpu_released && cpu_halted) halt_seen <= 1;
+	end
+end
+assign menumask[15:1] = {entry_read, audio_seen, halt_seen, sound_seen, write_seen, pc_ok, header_ok,
+	rom_read, cpu_released, machine_reset_n, pram_ready, sdram_ready && (&cap_ok),
+	sdram_ready, rom_last, rom_loaded};
 
 `ifdef MACLCII_IIE
 wire        iie_req, iie_we, iie_ack;
@@ -518,7 +585,7 @@ sdram sdram
 (
 	// Keep the training workload but run every pass at the same phase.
 	.clk(clk_mem), .clk_sdc(clk_sdc), .clk_cap(clk_cap), .cap_ready(1'b1), .phi(phi), .reset_n(pll_locked),
-	.ready(sdram_ready), .cap_sel(), .cap_ok(), .cap_fail_a(), .cap_fail_b(),
+	.ready(sdram_ready), .cap_sel(), .cap_ok(cap_ok), .cap_fail_a(), .cap_fail_b(),
 	.c1_ok(), .c1_fail(),
 	.cpu_start(mem_start), .cpu_req(mem_req), .cpu_we(mem_we), .cpu_addr(mem_addr),
 	.cpu_be(mem_be), .cpu_wdata(mem_wdata), .cpu_rdata(mem_rdata), .cpu_ack(mem_ack),
@@ -568,7 +635,8 @@ lcii_machine #(.CDROM_EN(CDROM_EN)) machine
 	.scsi_sd_buff_addr(sd_buff_addr), .scsi_sd_buff_dout(sd_buff_dout), .scsi_sd_buff_din(scsi_sd_buff_din),
 	.scsi_sd_buff_wr(sd_buff_wr),
 	.scc_port_in(6'b110_110), .scc_port_out(),   // both serial ports empty
-	.dbg_addr(), .dbg_fc(), .dbg_as_n(), .dbg_berr(), .dbg_halted(),
+	.dbg_addr(), .dbg_fc(), .dbg_as_n(), .dbg_berr(), .dbg_halted(cpu_halted),
+	.dbg_cpu_reset_n(cpu_released), .dbg_asc_write(asc_write),
 	.audio(asc_audio), .reset_out_n(), .dbg_regs(),
 	.clk_pix(clk_vid), .pix_hold(!pll_video_locked || pix_quiet),
 	.hsync(hsync), .vsync(vsync), .hblank(hblank), .vblank(vblank), .de(de), .ce_pix(ce_pix),
