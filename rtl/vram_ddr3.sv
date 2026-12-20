@@ -15,10 +15,10 @@
 // most 129 beats, and DDR3 latency never reaches the pixels.
 //
 //   clk_sys  CPU write strobe -> capture register + toggle.  clk_mem is the
-//            same PLL at 2x clk_sys (65 / 32.5 MHz, zero phase), so the
+//            same PLL at 3x clk_sys (94.0032 / 31.3344 MHz), so the
 //            crossing is an ordinary timed single-cycle path, no synchronizer.
 //   clk_mem  write queue (512 deep, M10K) -> write gather (same-beat merge,
-//            up to 8 sequential beats per burst) -> DDR3; line DMA (32-beat
+//            up to 8 sequential single writes) -> DDR3; line DMA (32-beat
 //            bursts) into the line cache; every dequeued write is also
 //            patched into any cached line it falls in (snoop).
 //   clk_vid  line controller: keeps the line the V8 is fetching (fetch base)
@@ -276,9 +276,8 @@ reg  [7:0] dma_left = 8'd0;      // beats not yet requested
 reg  [7:0] dma_idx = 8'd0;       // next cache index to write
 reg  [7:0] dma_rx = 8'd0;        // beats still due for the burst in flight
 
-// Write gather: dequeued writes merge into up to GB sequential beats, sent
-// as one burst.  Under DDR3 contention the queue backs up and bursts form by
-// themselves; on a quiet bus a lone write goes out at once.
+// Gather up to GB sequential beats, merging byte lanes within each beat.
+// Stop at the end of the VRAM window so the DDR address cannot spill over.
 reg [63:0] bb_data [0:GB-1];
 reg  [7:0] bb_be   [0:GB-1];
 reg [15:0] bb_beat0 = 16'd0;
@@ -295,7 +294,8 @@ wire  [1:0] e_be2   = wq_q[35:34];
 wire [15:0] e_beat  = e_addr[17:2];
 wire  [7:0] e_be    = {6'd0, e_be2} << (2 * e_addr[1:0]);
 wire        e_merge  = (bb_n != 4'd0) && (e_beat == bb_last);
-wire        e_append = (bb_n != 4'd0) && (bb_n != 4'(GB)) && (e_beat == bb_last + 16'd1);
+wire        e_append = (bb_n != 4'd0) && (bb_n != 4'(GB)) &&
+                       (bb_last != 16'hffff) && (e_beat == bb_last + 16'd1);
 wire        e_fits   = (bb_n == 4'd0) || e_merge || e_append;
 wire  [3:0] e_slot4  = e_merge ? bb_n - 4'd1 : bb_n;
 wire  [2:0] e_slot   = e_slot4[2:0];
@@ -380,7 +380,9 @@ always @(posedge clk_mem) begin
         end else if (bb_n != 4'd0) begin
             // the head does not continue the gather (or there is none): send
             ddr_address    <= DDR_BASE + {13'd0, bb_beat0};
-            ddr_burstcount <= {4'd0, bb_n};
+            // Each accepted write completes its own transaction. No tail
+            // beats need to be supplied by the terminator on a core switch.
+            ddr_burstcount <= 8'd1;
             ddr_writedata  <= bb_data[0];
             ddr_byteenable <= bb_be[0];
             ddr_write      <= 1'b1;
@@ -388,6 +390,8 @@ always @(posedge clk_mem) begin
             mst            <= M_WR;
         end else if (dma_pend) begin
             ddr_address    <= DDR_BASE + {13'd0, dma_beat};
+            // Cache fills consume every lane, even after a byte write.
+            ddr_byteenable <= 8'hff;
             ddr_burstcount <= (dma_left > BURST) ? BURST : dma_left;
             dma_rx         <= (dma_left > BURST) ? BURST : dma_left;
             ddr_read       <= 1'b1;
@@ -405,6 +409,7 @@ always @(posedge clk_mem) begin
                 mst       <= M_IDLE;
             end else begin
                 wr_i           <= wr_i + 3'd1;
+                ddr_address    <= ddr_address + 29'd1;
                 ddr_writedata  <= bb_data[wr_i + 3'd1];
                 ddr_byteenable <= bb_be[wr_i + 3'd1];
             end
@@ -437,6 +442,25 @@ always @(posedge clk_mem) begin
     end
     endcase
 end
+
+`ifdef FORMAL
+reg past_valid = 0;
+always @(posedge clk_mem) begin
+    past_valid <= 1;
+    assert (!(ddr_read && ddr_write));
+    if (ddr_read) begin
+        assert (ddr_byteenable == 8'hff);
+        assert (ddr_burstcount != 0 && ddr_burstcount <= BURST);
+    end
+    if (ddr_write) assert (ddr_burstcount == 1);
+    if (past_valid && $past((ddr_read || ddr_write) && ddr_waitrequest)) begin
+        assert ($stable({ddr_read, ddr_write, ddr_address, ddr_burstcount, ddr_byteenable}));
+        if (ddr_write) assert ($stable(ddr_writedata));
+    end
+    if (past_valid && $past(ddr_write && !ddr_waitrequest) && ddr_write)
+        assert (ddr_address == $past(ddr_address) + 29'd1);
+end
+`endif
 
 wire unused_ok = &{1'b0, vid_raddr[17:10], rd_lanes[1:0], req_end[1:0], e_slot4[3]};
 

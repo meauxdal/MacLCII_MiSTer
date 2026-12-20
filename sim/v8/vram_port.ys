@@ -1,0 +1,14 @@
+# From the repository root: yosys -s sim/v8/vram_port.ys
+# Check the command port with arbitrary stalls. Reduce only the queue depth
+# and trim the pixel RAM. This is a bounded protocol check, not a CDC test.
+read_verilog -formal -sv rtl/vram_ddr3.sv
+chparam -set WQ_AW 3 vram_ddr3
+hierarchy -top vram_ddr3
+proc
+async2sync
+chformal -lower
+delete -output o:vid_rdata o:wq_peak o:wq_overflow
+opt_clean
+memory
+opt_clean
+sat -verify -seq 16 -prove-asserts -timeout 20
