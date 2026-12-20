@@ -17,8 +17,8 @@
 //   clk_sys  CPU write strobe -> capture register + toggle.  clk_mem is the
 //            same PLL at 3x clk_sys (94.0032 / 31.3344 MHz), so the
 //            crossing is an ordinary timed single-cycle path, no synchronizer.
-//   clk_mem  write queue (512 deep, M10K) -> write gather (same-beat merge,
-//            up to 8 sequential single writes) -> DDR3; line DMA (32-beat
+//   clk_mem  write queue (512 deep, M10K) -> single-beat byte merge
+//            -> DDR3; line DMA (32-beat
 //            bursts) into the line cache; every dequeued write is also
 //            patched into any cached line it falls in (snoop).
 //   clk_vid  line controller: keeps the line the V8 is fetching (fetch base)
@@ -82,7 +82,6 @@ module vram_ddr3 #(
 
 localparam integer WQ_DEPTH = 1 << WQ_AW;
 localparam [7:0]   BURST = 8'd32;        // line DMA burst
-localparam integer GB = 8;               // write gather, beats
 
 initial begin
     ddr_address = 29'd0; ddr_burstcount = 8'd1; ddr_writedata = 64'd0;
@@ -276,16 +275,10 @@ reg  [7:0] dma_left = 8'd0;      // beats not yet requested
 reg  [7:0] dma_idx = 8'd0;       // next cache index to write
 reg  [7:0] dma_rx = 8'd0;        // beats still due for the burst in flight
 
-// Gather up to GB sequential beats, merging byte lanes within each beat.
-// Stop at the end of the VRAM window so the DDR address cannot spill over.
-reg [63:0] bb_data [0:GB-1];
-reg  [7:0] bb_be   [0:GB-1];
-reg [15:0] bb_beat0 = 16'd0;
-// The last accepted beat is the tail on both merges and appends. Keep
-// the address off the count -> adder -> compare -> byte-enable path.
-reg [15:0] bb_last = 16'd0;
-reg  [3:0] bb_n = 4'd0;          // beats gathered
-reg  [2:0] wr_i = 3'd0;          // beat being written
+// The DDR output registers double as the merge buffer while write is low.
+// Leave the next address queued until this one has been accepted.
+reg merge_pending = 1'b0;
+reg [15:0] merge_beat = 16'd0;
 
 // the head entry
 wire [17:0] e_addr  = wq_q[17:0];
@@ -293,12 +286,7 @@ wire [15:0] e_data  = wq_q[33:18];
 wire  [1:0] e_be2   = wq_q[35:34];
 wire [15:0] e_beat  = e_addr[17:2];
 wire  [7:0] e_be    = {6'd0, e_be2} << (2 * e_addr[1:0]);
-wire        e_merge  = (bb_n != 4'd0) && (e_beat == bb_last);
-wire        e_append = (bb_n != 4'd0) && (bb_n != 4'(GB)) &&
-                       (bb_last != 16'hffff) && (e_beat == bb_last + 16'd1);
-wire        e_fits   = (bb_n == 4'd0) || e_merge || e_append;
-wire  [3:0] e_slot4  = e_merge ? bb_n - 4'd1 : bb_n;
-wire  [2:0] e_slot   = e_slot4[2:0];
+wire        e_fits = !merge_pending || (e_beat == merge_beat);
 
 // snoop hits of the head entry; a beat at a line boundary sits in both
 // slots, and the second patch takes the next clock (sn1_pend)
@@ -317,11 +305,11 @@ reg       last_dma = 1'b0;
 // (only with nothing gathered) or a DMA burst is owed its turn.
 always @(*) begin
     wq_pop = (mst == M_IDLE) && wq_ready && e_fits && !sn1_pend &&
-             !(req_new && bb_n == 4'd0) &&
-             !(dma_pend && !last_dma && bb_n == 4'd0);
+             !(req_new && !merge_pending) &&
+             !(dma_pend && !last_dma && !merge_pending);
 end
 
-integer gi, slot;
+integer gi;
 always @(posedge clk_mem) begin
     lc_we <= 8'h00;
 
@@ -332,7 +320,7 @@ always @(posedge clk_mem) begin
             lc_wdata <= {4{sn1_data}};
             lc_we    <= sn1_be;
             sn1_pend <= 1'b0;
-        end else if (req_new && bb_n == 4'd0) begin
+        end else if (req_new && !merge_pending) begin
             // take a fill request: nothing gathered, so every write the
             // snoop saw under the old slot range is already in the DDR3
             // ahead of the fill
@@ -349,20 +337,16 @@ always @(posedge clk_mem) begin
                 else          begin sbase0 <= req_first; slen0 <= req_beats; end
             end
         end else if (wq_pop) begin
-            bb_last <= e_beat;
-            if (bb_n == 4'd0) bb_beat0 <= e_beat;
-            if (!e_merge) bb_n <= bb_n + 4'd1;
-            // Merge locally without reading the mask through a slot mux.
-            for (slot = 0; slot < GB; slot = slot + 1)
-                if (e_slot == slot[2:0])
-                    bb_be[slot] <= e_merge ? (bb_be[slot] | e_be) : e_be;
+            merge_pending  <= 1'b1;
+            merge_beat     <= e_beat;
+            ddr_byteenable <= merge_pending ? (ddr_byteenable | e_be) : e_be;
             for (gi = 0; gi < 4; gi = gi + 1)
                 if (e_addr[1:0] == gi[1:0]) begin
-                    if (e_be2[0]) bb_data[e_slot][16*gi +: 8]     <= e_data[7:0];
-                    if (e_be2[1]) bb_data[e_slot][16*gi + 8 +: 8] <= e_data[15:8];
+                    if (e_be2[0]) ddr_writedata[16*gi +: 8]     <= e_data[7:0];
+                    if (e_be2[1]) ddr_writedata[16*gi + 8 +: 8] <= e_data[15:8];
                 end
             last_dma <= 1'b0;
-            // snoop: patch the cached lines now (the gathered burst goes to
+            // snoop: patch the cached lines now (the merged write goes to
             // the DDR3 ahead of any later fill, see the fill request above)
             if (hit0) begin
                 lc_waddr <= {1'b0, off0[7:0]};
@@ -377,16 +361,13 @@ always @(posedge clk_mem) begin
             sn1_off  <= off1[7:0];
             sn1_be   <= e_be;
             sn1_data <= e_data;
-        end else if (bb_n != 4'd0) begin
+        end else if (merge_pending) begin
             // the head does not continue the gather (or there is none): send
-            ddr_address    <= DDR_BASE + {13'd0, bb_beat0};
+            ddr_address    <= DDR_BASE + {13'd0, merge_beat};
             // Each accepted write completes its own transaction. No tail
             // beats need to be supplied by the terminator on a core switch.
             ddr_burstcount <= 8'd1;
-            ddr_writedata  <= bb_data[0];
-            ddr_byteenable <= bb_be[0];
             ddr_write      <= 1'b1;
-            wr_i           <= 3'd0;
             mst            <= M_WR;
         end else if (dma_pend) begin
             ddr_address    <= DDR_BASE + {13'd0, dma_beat};
@@ -400,19 +381,11 @@ always @(posedge clk_mem) begin
         end
     end
 
-    // stream the gathered beats; no burst read may pass them
     M_WR: begin
         if (!ddr_waitrequest) begin
-            if ({1'b0, wr_i} == bb_n - 4'd1) begin
-                ddr_write <= 1'b0;
-                bb_n      <= 4'd0;
-                mst       <= M_IDLE;
-            end else begin
-                wr_i           <= wr_i + 3'd1;
-                ddr_address    <= ddr_address + 29'd1;
-                ddr_writedata  <= bb_data[wr_i + 3'd1];
-                ddr_byteenable <= bb_be[wr_i + 3'd1];
-            end
+            ddr_write     <= 1'b0;
+            merge_pending <= 1'b0;
+            mst           <= M_IDLE;
         end
     end
 
@@ -452,16 +425,30 @@ always @(posedge clk_mem) begin
         assert (ddr_byteenable == 8'hff);
         assert (ddr_burstcount != 0 && ddr_burstcount <= BURST);
     end
-    if (ddr_write) assert (ddr_burstcount == 1);
+    if (ddr_write) begin
+        assert (ddr_burstcount == 1);
+        assert (merge_pending && !wq_pop);
+        assert (ddr_address == DDR_BASE + {13'd0, merge_beat});
+    end
     if (past_valid && $past((ddr_read || ddr_write) && ddr_waitrequest)) begin
         assert ($stable({ddr_read, ddr_write, ddr_address, ddr_burstcount, ddr_byteenable}));
         if (ddr_write) assert ($stable(ddr_writedata));
     end
-    if (past_valid && $past(ddr_write && !ddr_waitrequest) && ddr_write)
-        assert (ddr_address == $past(ddr_address) + 29'd1);
+    if (past_valid && $past(wq_pop)) begin
+        assert (merge_pending && merge_beat == $past(e_beat));
+        assert (ddr_byteenable == $past(merge_pending ? ddr_byteenable | e_be : e_be));
+    end
+end
+for (genvar b = 0; b < 8; b = b+1) begin : check_lane
+    always @(posedge clk_mem) if (past_valid && $past(wq_pop)) begin
+        if ($past(e_be[b]))
+            assert (ddr_writedata[8*b +: 8] == $past(e_data[8*(b%2) +: 8]));
+        else
+            assert ($stable(ddr_writedata[8*b +: 8]));
+    end
 end
 `endif
 
-wire unused_ok = &{1'b0, vid_raddr[17:10], rd_lanes[1:0], req_end[1:0], e_slot4[3]};
+wire unused_ok = &{1'b0, vid_raddr[17:10], rd_lanes[1:0], req_end[1:0]};
 
 endmodule
