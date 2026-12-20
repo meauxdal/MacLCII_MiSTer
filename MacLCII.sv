@@ -611,6 +611,17 @@ wire [7:0] vga_r, vga_g, vga_b;
 
 assign DDRAM_CLK = clk_mem;
 
+// Keep the HPS port idle from configuration. The scaler uses its own port.
+`ifdef LCII_DISABLE_VRAM_DDR3
+localparam bit VRAM_DDR3_ENABLED = 1'b0;
+`else
+localparam bit VRAM_DDR3_ENABLED = 1'b1;
+`endif
+
+wire vram_ddr_read, vram_ddr_write;
+assign DDRAM_RD = VRAM_DDR3_ENABLED && vram_ddr_read;
+assign DDRAM_WE = VRAM_DDR3_ENABLED && vram_ddr_write;
+
 lcii_machine #(.CDROM_EN(CDROM_EN)) machine
 (
 	.clk(clk_sys), .clk_k(1'b0), .phi1(phi1), .phi2(phi2), .reset_n(machine_reset_n), .simm_size(simm_size),
@@ -644,8 +655,9 @@ lcii_machine #(.CDROM_EN(CDROM_EN)) machine
 	.vga_r(vga_r), .vga_g(vga_g), .vga_b(vga_b),
 	.clk_mem(clk_mem),
 	.ddr_address(DDRAM_ADDR), .ddr_burstcount(DDRAM_BURSTCNT), .ddr_writedata(DDRAM_DIN),
-	.ddr_byteenable(DDRAM_BE), .ddr_read(DDRAM_RD), .ddr_write(DDRAM_WE),
-	.ddr_waitrequest(DDRAM_BUSY), .ddr_readdatavalid(DDRAM_DOUT_READY), .ddr_readdata(DDRAM_DOUT)
+	.ddr_byteenable(DDRAM_BE), .ddr_read(vram_ddr_read), .ddr_write(vram_ddr_write),
+	.ddr_waitrequest(!VRAM_DDR3_ENABLED || DDRAM_BUSY),
+	.ddr_readdatavalid(VRAM_DDR3_ENABLED && DDRAM_DOUT_READY), .ddr_readdata(DDRAM_DOUT)
 );
 
 assign LED_DISK = {1'b0, flp_loading | (|sd_ack)};
