@@ -1,0 +1,16 @@
+# From the repository root run yosys -s sim/swim/cell_errors.ys
+read_verilog rtl/swim.v
+prep -top swim
+async2sync
+opt_clean
+
+# A write splice can interrupt sync before the first mark. Check the
+# error register input for C_IDLE, C_SYNC, C_WAIT and C_MARK together.
+sat -seq 1 -set csm[2] 0 -prove all_err[5:4] 0 -verify
+
+# In C_LOCK, retain the two distinct errors and accept normal cells.
+sat -seq 1 -set csm 4 -set wide_now 1 -prove all_err[5:4] 2 -verify
+sat -seq 1 -set csm 4 -set cell_ok 1 -set ccls 0 -prove all_err[5:4] 1 -verify
+sat -seq 1 -set csm 4 -set wide_now 0 -set cell_ok 0 -prove all_err[5:4] 0 -verify
+sat -seq 1 -set csm 4 -set ccls[2:1] 1 -set cell_ok 1 -prove all_err[5:4] 0 -verify
+sat -seq 1 -set csm 4 -set ccls 4 -set cell_ok 1 -prove all_err[5:4] 0 -verify

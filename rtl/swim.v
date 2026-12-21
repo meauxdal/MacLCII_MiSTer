@@ -52,7 +52,9 @@
 //   9) starts at all ones with the byte's first bit, so it covers the
 //   three A1s and the field.  Locked, the machine stays locked until
 //   ACTION is cleared (4.2); a cell error there is flagged and adds no
-//   bits.
+//   bits.  While hunting for the first mark, a bad cell restarts sync
+//   without latching an error.  The ROM starts looking for the data field
+//   early enough to see the write splice in a rewritten sector's sync.
 //   The FIFO: two bytes.  A byte arriving with both full is an overrun
 //   (error bit 0) and is lost.  The Data register (with ACTION) and the
 //   Mark register read the head: a mark through the Data register is
@@ -548,8 +550,8 @@ module swim #(
   wire        w_tog = tk_end && wtok;                         // a 1 token's terminal count
   // the error bits raised this clock (User's Ref p. 23)
   wire  [7:0] rc_err  = {2'b00,
-                         wide_now,                                            // 5 too wide
-                         cell_ok && ccls == 3'd0,                             // 4 too narrow
+                         wide_now && csm == C_LOCK,                           // 5 too wide
+                         cell_ok && ccls == 3'd0 && csm == C_LOCK,            // 4 too narrow
                          1'b0,
                          (rd_data || rd_mark) && f_n == 0,                    // 2 nothing to read
                          rd_data && f_n != 0 && f_m0,                         // 1 a mark through Data
