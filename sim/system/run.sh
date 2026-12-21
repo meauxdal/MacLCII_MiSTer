@@ -31,7 +31,7 @@ verilator --binary --timing -j 0 -O3 --x-assign fast --x-initial fast \
   rtl/lcii_machine.v rtl/v8.v rtl/via6522.v rtl/scc8530.v rtl/scc8530_chan.v \
   rtl/ncr53c80.v rtl/scsi_bus.v rtl/scsi.v rtl/swim.v rtl/fdhd.v \
   rtl/egret/egret.sv rtl/egret/m68hc05_core.sv rtl/egret/m68hc05_alu.sv \
-  rtl/adb_device.sv rtl/pseudovia.sv rtl/v8_asc.sv rtl/ariel.sv rtl/v8_video.sv rtl/vram_ddr3.sv \
+  rtl/adb_device.sv rtl/pseudovia.sv rtl/v8_asc.sv rtl/ariel.sv rtl/v8_video.sv rtl/vram_ddr3.sv rtl/vram_bram.sv \
   > $OBJ/build.log 2>&1 || { grep -m 20 -i "%Error" $OBJ/build.log; exit 1; }
 
 $VL/tb_lcii "$@"

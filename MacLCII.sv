@@ -226,7 +226,7 @@ hps_io #(.CONF_STR(CONF_STR), .WIDE(1), .VDNUM(7)) hps_io
 
 ///////////////////////   CLOCKS   ///////////////////////////////
 // rtl/pll: clk_sys is 2 x C16M = 31.3344 MHz; clk_mem is 3 x clk_sys for the
-// SDRAM, phase-locked, and also clocks the framebuffer's DDR3 port;
+// SDRAM, phase-locked, and also clocks the optional DDR3 port;
 // clk_sdc drives the SDRAM clock. The diagnostic fixes clk_cap at A
 // throughout training and ROM download. phi1
 // and phi2 mark C16M's edges, one clk_sys each, alternating.
@@ -611,18 +611,24 @@ wire [7:0] vga_r, vga_g, vga_b;
 
 assign DDRAM_CLK = clk_mem;
 
-// Keep the HPS port idle from configuration. The scaler uses its own port.
+// The scaler has a separate port. Default to the dual-clock M10K copy.
+`ifdef LCII_DDR3_VIDEO
+localparam bit ONCHIP_VIDEO = 1'b0;
+`else
+localparam bit ONCHIP_VIDEO = 1'b1;
+`endif
+
 `ifdef LCII_DISABLE_VRAM_DDR3
 localparam bit VRAM_DDR3_ENABLED = 1'b0;
 `else
-localparam bit VRAM_DDR3_ENABLED = 1'b1;
+localparam bit VRAM_DDR3_ENABLED = !ONCHIP_VIDEO;
 `endif
 
 wire vram_ddr_read, vram_ddr_write;
 assign DDRAM_RD = VRAM_DDR3_ENABLED && vram_ddr_read;
 assign DDRAM_WE = VRAM_DDR3_ENABLED && vram_ddr_write;
 
-lcii_machine #(.CDROM_EN(CDROM_EN)) machine
+lcii_machine #(.CDROM_EN(CDROM_EN), .ONCHIP_VIDEO(ONCHIP_VIDEO)) machine
 (
 	.clk(clk_sys), .clk_k(1'b0), .phi1(phi1), .phi2(phi2), .reset_n(machine_reset_n), .simm_size(simm_size),
 	.mem_start(mem_start), .mem_req(mem_req), .mem_we(mem_we), .mem_addr(mem_addr),

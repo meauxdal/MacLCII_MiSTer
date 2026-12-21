@@ -1,0 +1,14 @@
+# Run from the root with yosys -s sim/v8/vram_bram.ys
+# Reduced depth, one edge per port per step. Avoid read/write collisions
+# on the checked samples. This checks byte lanes and registered latency.
+read_verilog -sv rtl/vram_bram.sv
+chparam -set DEPTH 12 -set AW 4 vram_bram
+prep -top vram_bram
+memory
+opt_clean
+
+# Merge two bytes in the last word, write another word, then read both.
+sat -verify -seq 5 -set a_we 1 -set a_addr 11 -set-at 1 a_be 2 -set-at 1 a_din 16'hA500 -set-at 2 a_be 1 -set-at 2 a_din 16'h005A -set-at 3 a_addr 0 -set-at 3 a_be 3 -set-at 3 a_din 16'h1234 -set-at 4 a_we 0 -set-at 4 b_addr 11 -set-at 5 b_addr 0 -prove-skip 4 -prove b_dout 16'hA55A
+
+# A masked write must leave both bytes intact.
+sat -verify -seq 4 -set a_we 1 -set a_addr 0 -set-at 1 a_be 3 -set-at 1 a_din 16'h1234 -set-at 2 a_be 0 -set-at 3 a_we 0 -set-at 3 b_addr 0 -prove-skip 3 -prove b_dout 16'h1234

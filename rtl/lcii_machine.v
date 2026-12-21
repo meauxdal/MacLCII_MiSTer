@@ -30,12 +30,11 @@
 //   The V8's mono FIFO chip, on VIA1's reset like the other devices.  Its
 //   half-empty interrupt goes to the pseudo-VIA.
 //
-// VIDEO (MacLC_MiSTer's V8 scanout, Ariel and DDR3 framebuffer)
+// VIDEO (MacLC_MiSTer's V8 scanout, Ariel and dual-port framebuffer)
 //   The CPU reads and writes VRAM at SDRAM 12 MB; each write is also packed
 //   (line * words_per_line + column, the 1024-byte stride gap dropped) into
-//   the scanout copy in DDR3.  Scanout and Ariel's lookup run on clk_pix;
-//   clk_mem must be a multiple of clk from the same PLL at zero phase
-//   (vram_ddr3).
+//   a scanout copy. The on-chip RAM crosses from clk to clk_pix.
+//   The optional DDR3 backend requires a related, faster clk_mem.
 //   VBL goes to the pseudo-VIA, which also holds the depth and the sense
 //   lines.
 //
@@ -45,7 +44,8 @@
 
 module lcii_machine #(
   parameter CDROM_EN = 1,              // the CD-ROM at SCSI ID 3
-  parameter CPU020   = 0               // 1: the LC: a 68020 with the LC's HMMU and no PMMU (tg68k.v)
+  parameter CPU020   = 0,              // 1: the LC: a 68020 with the LC's HMMU and no PMMU (tg68k.v)
+  parameter ONCHIP_VIDEO = 1
 ) (
   input         clk,
   input         clk_k,
@@ -395,16 +395,41 @@ module lcii_machine #(
   wire        vram_vis  = {2'b00, vram_col} < words_per_line;
   assign dbg_visible_write = vram_we && vram_vis;
 
-  vram_ddr3 vram (
-    .clk_sys(clk), .cpu_addr(vram_pack[17:0]), .cpu_din(vram_wdata), .cpu_be(vram_be),
-    .cpu_we(vram_we && vram_vis),
-    .clk_vid(clk_pix), .reset_vid(vid_reset),
-    .vid_base(vid_base), .vid_wpl(words_per_line), .vid_raddr(vid_raddr), .vid_rdata(vid_rdata),
-    .clk_mem(clk_mem),
-    .ddr_address(ddr_address), .ddr_burstcount(ddr_burstcount), .ddr_writedata(ddr_writedata),
-    .ddr_byteenable(ddr_byteenable), .ddr_read(ddr_read), .ddr_write(ddr_write),
-    .ddr_waitrequest(ddr_waitrequest), .ddr_readdatavalid(ddr_readdatavalid), .ddr_readdata(ddr_readdata),
-    .wq_overflow(), .wq_peak());
+  generate if (ONCHIP_VIDEO) begin : g_bram
+    // Register the packed address before it fans out across 384 M10Ks.
+    // Ignore writes to offscreen rows beyond the largest packed frame.
+    reg [17:0] addr;
+    reg [15:0] data;
+    reg [1:0] lanes;
+    reg we = 1'b0;
+    always @(posedge clk) begin
+      addr  <= vram_pack[17:0];
+      data  <= vram_wdata;
+      lanes <= vram_be;
+      we    <= vram_we && vram_vis && vram_pack < 20'd196608;
+    end
+    vram_bram vram (
+      .a_clk(clk), .a_addr(addr), .a_din(data), .a_be(lanes), .a_we(we), .a_dout(),
+      .b_clk(clk_pix), .b_addr(vid_raddr), .b_dout(vid_rdata));
+
+    assign ddr_read       = 1'b0;
+    assign ddr_write      = 1'b0;
+    assign ddr_address    = 29'd0;
+    assign ddr_burstcount = 8'd1;
+    assign ddr_writedata  = 64'd0;
+    assign ddr_byteenable = 8'd0;
+  end else begin : g_ddr
+    vram_ddr3 vram (
+      .clk_sys(clk), .cpu_addr(vram_pack[17:0]), .cpu_din(vram_wdata), .cpu_be(vram_be),
+      .cpu_we(vram_we && vram_vis),
+      .clk_vid(clk_pix), .reset_vid(vid_reset),
+      .vid_base(vid_base), .vid_wpl(words_per_line), .vid_raddr(vid_raddr), .vid_rdata(vid_rdata),
+      .clk_mem(clk_mem),
+      .ddr_address(ddr_address), .ddr_burstcount(ddr_burstcount), .ddr_writedata(ddr_writedata),
+      .ddr_byteenable(ddr_byteenable), .ddr_read(ddr_read), .ddr_write(ddr_write),
+      .ddr_waitrequest(ddr_waitrequest), .ddr_readdatavalid(ddr_readdatavalid), .ddr_readdata(ddr_readdata),
+      .wq_overflow(), .wq_peak());
+  end endgenerate
 
   // ------------------------------------------------------------ SWIM
   // One internal FDHD on /ENBL1; the LC II has no external drive port.
@@ -434,7 +459,8 @@ module lcii_machine #(
   // A6-A4 select the 53C80 register at $F10000. V8 also supplies DACK
   // for the DMA windows and the two pseudo-DMA aliases in the register window.
   wire scsi_stb = dev_strobe && c16_en && (scsi_sel || scsi_dack);
-  scsi_bus #(.CDROM_EN(CDROM_EN)) scsi (
+  // Eight sectors per target free 36 M10Ks for the on-chip framebuffer.
+  scsi_bus #(.CDROM_EN(CDROM_EN), .RING_LOG(ONCHIP_VIDEO ? 3 : 5)) scsi (
     .clk(clk), .reset_n(via_reset_n), .sys_reset_n(reset_n),
     .cs(scsi_sel), .dack(scsi_dack), .rd(scsi_stb && dev_rw), .wr(scsi_stb && !dev_rw),
     .rs(dev_addr[6:4]), .wdata(dev_wdata), .rdata(scsi_rdata), .drq(scsi_drq), .irq(scsi_irq),

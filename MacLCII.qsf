@@ -76,7 +76,8 @@ set_global_assignment -name SEED 1
 
 set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ALSA=1"
 
-# Uncomment to reproduce the isolated video diagnostic (no framebuffer DMA).
+# Default is on-chip scanout. Enable DDR3 for comparison, then disable its port for isolation.
+# set_global_assignment -name VERILOG_MACRO "LCII_DDR3_VIDEO=1"
 # set_global_assignment -name VERILOG_MACRO "LCII_DISABLE_VRAM_DDR3=1"
 
 # SE30_PLAN.md 3.8 item 18: the SDRAM read capture is timed at chain zero

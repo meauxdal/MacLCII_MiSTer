@@ -34,7 +34,8 @@
 module scsi_bus #(
   parameter integer DESKEW = 4,         // clocks the target's REQ must hold before the bus sees it
   parameter integer CDROM_EN = 1,       // the CD-ROM at ID 3
-  parameter integer CD_SPINUP_LOG = 27  // the CD's spin-up, 2^n clocks (~4.3 s at 31.3 MHz); benches shorten it
+  parameter integer CD_SPINUP_LOG = 27, // the CD's spin-up, 2^n clocks (~4.3 s at 31.3 MHz); benches shorten it
+  parameter integer RING_LOG = 5
 ) (
   input             clk,
   input             reset_n,           // RESET*: the 53C80's /RESET (the CPU's RESET instruction included)
@@ -115,7 +116,7 @@ module scsi_bus #(
   genvar i;
   generate for (i = 0; i < 2; i = i + 1) begin : g_disk
     wire signed [15:0] snd_l_nc, snd_r_nc;
-    scsi #(.ID(i[2:0]), .CDROM(0)) target (
+    scsi #(.ID(i[2:0]), .CDROM(0), .RING_LOG(RING_LOG)) target (
       .clk(clk), .rst(c_rst), .sys_rst(!sys_reset_n),
       .bus_busy(|t_bsy), .cd_enable(1'b0),
       .sel(c_sel), .atn(c_atn), .ack(c_ack),
@@ -135,7 +136,7 @@ module scsi_bus #(
 
   generate if (CDROM_EN != 0) begin : g_cd
     wire signed [15:0] snd_l_nc, snd_r_nc;
-    scsi #(.ID(3'd3), .CDROM(1), .CD_AUDIO(0), .SPINUP_LOG(CD_SPINUP_LOG)) target (
+    scsi #(.ID(3'd3), .CDROM(1), .CD_AUDIO(0), .SPINUP_LOG(CD_SPINUP_LOG), .RING_LOG(RING_LOG)) target (
       .clk(clk), .rst(c_rst), .sys_rst(!sys_reset_n),
       .bus_busy(|t_bsy), .cd_enable(1'b1),
       .sel(c_sel), .atn(c_atn), .ack(c_ack),
