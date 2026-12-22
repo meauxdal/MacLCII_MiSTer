@@ -831,6 +831,8 @@ PROCESS (clk, exe_opcode, OP1out, OP2out, reg_QB, one_bit_in, bchg, bset, bit_Nu
 PROCESS (clk, mux, mask, bitnr, bf_ins, bf_bchg, bf_bset, bf_exts, bf_shift, inmux0, inmux1, inmux2, inmux3, bf_set2, OP1out, OP2out, 
 			result_tmp, bf_ext_in, mask_not_zero, exec, shift, datareg, bf_NFlag, result, reg_QB, unshifted_bitmask, bf_d32, bf_s32, 
 			shifted_bitmask, bf_loffset, bitmaskmux0, bitmaskmux1, bitmaskmux2, bitmaskmux3, bf_width)
+	VARIABLE sign_byte : std_logic_vector(1 downto 0);
+	VARIABLE sign_index : std_logic_vector(5 downto 0);
 	BEGIN
 		IF rising_edge(clk) THEN		
 			IF clkena_lw = '1' THEN
@@ -882,7 +884,17 @@ PROCESS (clk, mux, mask, bitnr, bf_ins, bf_bchg, bf_bset, bf_exts, bf_shift, inm
 			END IF;	
 		END LOOP;
 		
-		bf_NFlag <= datareg(conv_integer(bf_width));
+		-- Select N in parallel with the field shifter and mask. The width
+		-- encodes the last included bit, so masking never clears this bit.
+		-- Undo the 32-bit byte rotation first, then the fine shift into
+		-- the 40-bit input. Only the byte addition wraps at 32 bits.
+		sign_byte := bf_width(4 downto 3) + bf_shift(4 downto 3);
+		sign_index := ('0' & sign_byte & bf_width(2 downto 0)) + ("000" & bf_shift(2 downto 0));
+		IF bf_ins='1' THEN
+			bf_NFlag <= reg_QB(conv_integer(bf_width(4 downto 0)));
+		ELSE
+			bf_NFlag <= shift(conv_integer(sign_index));
+		END IF;
 		IF bf_exts='1' AND bf_NFlag='1' THEN
 			bf_datareg <= datareg OR unshifted_bitmask;
 		ELSE	

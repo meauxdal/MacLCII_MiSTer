@@ -263,7 +263,8 @@ architecture rtl of TG68K_PMMU_030 is
   -- atc_isn_t removed (was for atc_is_insn, now removed)
   -- ATC shift stores the effective page shift for the translation that populated the entry.
   -- This can exceed TC.PS when a page descriptor terminates the walk early (large pages).
-  type atc_shift_t is array(0 to ATC_ENTRIES-1) of integer range 0 to 32;
+  subtype atc_shift_bits_t is integer range 8 to 15;
+  type atc_shift_t is array(0 to ATC_ENTRIES-1) of atc_shift_bits_t;
   type atc_page_size_t is array(0 to ATC_ENTRIES-1) of integer range 0 to 15; -- MC68030 PS field value (8-15)
   type atc_level_t is array(0 to ATC_ENTRIES-1) of std_logic_vector(2 downto 0); -- BUG #412: walk level for MMUSR N field
   type atc_fault_status_t is array(0 to ATC_ENTRIES-1) of std_logic_vector(15 downto 0); -- Cached MMUSR fault class for ATC fault entries
@@ -342,7 +343,7 @@ architecture rtl of TG68K_PMMU_030 is
   signal walk_log_base  : std_logic_vector(31 downto 0) := (others => '0');
   signal walk_phys_base : std_logic_vector(31 downto 0) := (others => '0');
   -- Effective page shift for the current translation (may exceed TC.PS for large pages).
-  signal walk_page_shift: integer range 0 to 32 := 12;
+  signal walk_page_shift: atc_shift_bits_t := 12;
   signal walk_page_size : integer range 0 to 15 := 12;  -- MC68030: PS values 8-15
   
   -- PMMU instruction communication flags (to avoid multiple drivers)
@@ -512,6 +513,21 @@ architecture rtl of TG68K_PMMU_030 is
     mask := std_logic_vector(shift_left(unsigned(mask), shift));
     result := addr and mask;
     
+    return result;
+  end function;
+  -- Both normal and fault fills use TC.PS granularity, even for early
+  -- termination. Only bits 14:8 vary with the cached page size. Keep the
+  -- full base comparison so an unaligned tag cannot produce a false hit.
+  function align_atc(addr : std_logic_vector(31 downto 0);
+                     shift : atc_shift_bits_t) return std_logic_vector is
+    variable result : std_logic_vector(31 downto 0) := (others => '0');
+  begin
+    result(31 downto 15) := addr(31 downto 15);
+    for bit_idx in 8 to 14 loop
+      if shift <= bit_idx then
+        result(bit_idx) := addr(bit_idx);
+      end if;
+    end loop;
     return result;
   end function;
   -- Calculate page offset bits based on MC68030 PS field (TC bits 23:20)
@@ -2163,7 +2179,7 @@ begin
             -- aren't cleared until edge N+1 (walker process). Without this guard, the
             -- translation process could match a stale entry during that 1-cycle window.
             if atc_valid(i) = '1' and atc_flush_req = '0' then
-              aligned_addr := align_addr(addr_log, atc_shift(i));
+              aligned_addr := align_atc(addr_log, atc_shift(i));
               -- Debug: Log ATC check details for failing test addresses
               if addr_log = x"12343000" or addr_log = x"12344000" then
                 -- report "DEBUG_ATC_CHECK: addr=0x" & slv_to_hstring(addr_log) &
@@ -2458,7 +2474,7 @@ begin
             hit := '0';
             for i in 0 to ATC_ENTRIES-1 loop
               if atc_valid(i) = '1' then
-                aligned_addr := align_addr(ptest_addr, atc_shift(i));
+                aligned_addr := align_atc(ptest_addr, atc_shift(i));
                 if atc_fc(i) = ptest_fc and
                    aligned_addr = atc_log_base(i) then
                   hit := '1';
@@ -2648,7 +2664,7 @@ begin
           hit := '0';
           for i in 0 to ATC_ENTRIES-1 loop
             if atc_valid(i) = '1' then
-              aligned_addr := align_addr(saved_addr_log, atc_shift(i));
+              aligned_addr := align_atc(saved_addr_log, atc_shift(i));
               if atc_fc(i) = saved_fc and
                  aligned_addr = atc_log_base(i) then
                 hit := '1';
@@ -3028,7 +3044,7 @@ begin
             if pload_flush_pending = '1' then
               for i in 0 to ATC_ENTRIES-1 loop
                 if atc_valid(i) = '1' then
-                  if align_addr(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
+                  if align_atc(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
                     atc_valid(i) <= '0';
                     atc_mru(i) <= '0';
                     atc_buserr(i) <= '0';
@@ -4784,7 +4800,7 @@ begin
           -- Per MC68030 spec and WinUAE: PLOAD always flushes old entry before filling
           for i in 0 to ATC_ENTRIES-1 loop
             if atc_valid(i) = '1' then
-              if align_addr(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
+              if align_atc(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
                 atc_valid(i) <= '0';
                 atc_mru(i) <= '0';
                 atc_buserr(i) <= '0';
@@ -4804,7 +4820,7 @@ begin
           -- Step 1: Search for an existing entry covering this logical page/FC.
           for i in 0 to ATC_ENTRIES-1 loop
             if atc_valid(i) = '1' and not found_match and atc_fc(i) = saved_fc and
-               align_addr(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
+               align_atc(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
               replace_idx := i;
               found_match := true;
             end if;
@@ -4830,7 +4846,7 @@ begin
           -- Invalidate any duplicate entries for the same page/FC.
           for i in 0 to ATC_ENTRIES-1 loop
             if i /= replace_idx and atc_valid(i) = '1' and atc_fc(i) = saved_fc and
-               align_addr(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
+               align_atc(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
               atc_valid(i) <= '0';
               atc_mru(i) <= '0';
               atc_buserr(i) <= '0';
@@ -4900,7 +4916,7 @@ begin
             replace_idx := 0;
             for i in 0 to ATC_ENTRIES-1 loop
               if atc_valid(i) = '1' and not found_match and atc_fc(i) = saved_fc and
-                 align_addr(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
+                 align_atc(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
                 replace_idx := i;
                 found_match := true;
               end if;
@@ -4923,7 +4939,7 @@ begin
             end if;
             for i in 0 to ATC_ENTRIES-1 loop
               if i /= replace_idx and atc_valid(i) = '1' and atc_fc(i) = saved_fc and
-                 align_addr(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
+                 align_atc(saved_addr_log, atc_shift(i)) = atc_log_base(i) then
                 atc_valid(i) <= '0';
                 atc_mru(i) <= '0';
                 atc_buserr(i) <= '0';
@@ -5023,7 +5039,7 @@ begin
           for i in 0 to ATC_ENTRIES-1 loop
             if atc_valid(i) = '1' then
               if ((atc_fc(i) xor pflush_fc) and pflush_mask) = "000" and
-                 align_addr(pflush_addr, atc_shift(i)) = atc_log_base(i) then
+                 align_atc(pflush_addr, atc_shift(i)) = atc_log_base(i) then
                 atc_valid(i) <= '0';
                 atc_mru(i) <= '0';
                 atc_buserr(i) <= '0';

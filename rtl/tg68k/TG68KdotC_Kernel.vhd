@@ -888,6 +888,7 @@ architecture logic of TG68KdotC_Kernel is
 		-- PMMU register signals (now declared as output ports)
 	signal pmmu_reg_rdat    : std_logic_vector(31 downto 0);
 	signal pmmu_src_data    : std_logic_vector(31 downto 0);
+	signal pmove_read_addr  : std_logic_vector(3 downto 0);
 	signal pmmu_dn_data     : std_logic_vector(31 downto 0);  -- Direct register file read for PMOVE CPU-register mode (Dn/An)
 	-- BUG #70 SIMPLIFICATION (per BUILD_238): Simple 2-signal mechanism
 	-- BUILD_238 showed complex queue (for DESTINATION) was broken, simple mechanism (for SOURCE) worked
@@ -931,6 +932,8 @@ architecture logic of TG68KdotC_Kernel is
 	signal cp_reg_we    : std_logic;                      -- write cp_reg_d to register cp_reg_n at this edge
 	signal cp_reg_n     : std_logic_vector(3 downto 0);
 	signal cp_reg_d     : std_logic_vector(31 downto 0);
+	signal cp_read_addr : std_logic_vector(3 downto 0);
+	signal cp_read_data : std_logic_vector(31 downto 0);
 	signal cp_ea        : std_logic_vector(31 downto 0) := (others => '0');  -- the operand's address, advancing
 	signal cp_len       : std_logic_vector(7 downto 0) := (others => '0');   -- bytes still to move (this register's, in FMOVEM)
 	signal cp_part      : std_logic_vector(2 downto 0);   -- the next part: 4, 2 or 1 bytes
@@ -1575,9 +1578,9 @@ BEGIN
   -- PMOVE CPU-register source selects the live register file using the latched selector.
   -- During pmove_decode, use pmmu_opcode DIRECTLY because pmove_dn_regnum/areg are registered
   -- and only update at the end of the cycle.
-  pmmu_dn_data <= regfile(conv_integer('0' & pmmu_opcode(2 downto 0))) when (micro_state = pmove_decode AND pmmu_opcode(5 downto 3) = "000") else
-                  regfile(conv_integer('1' & pmmu_opcode(2 downto 0))) when (micro_state = pmove_decode AND pmmu_opcode(5 downto 3) = "001") else
-                  regfile(conv_integer(pmove_dn_areg & pmove_dn_regnum));
+  pmove_read_addr <= pmmu_opcode(3 downto 0) when micro_state = pmove_decode AND pmmu_opcode(5 downto 4) = "00" else
+                     pmove_dn_areg & pmove_dn_regnum;
+  pmmu_dn_data <= regfile(conv_integer(pmove_read_addr));
 
   -- Source data for PMMU register writes: from Dn normally, or from memory read in pmove_mem_to_mmu_hi
   -- PMOVE <ea>,<MMU reg>: use data_read (combinational) so the freshly returned bus data is written immediately
@@ -4104,6 +4107,13 @@ PROCESS (clk)
 -- the coprocessor interface's operand helpers (7d B2)
 -----------------------------------------------------------------------------
 	cp_an    <= regfile(conv_integer('1' & fline_opcode_latch(2 downto 0)));
+	-- Share one register read across single-register transfers, direct
+	-- operands and Dn updates. Keep the independent EA base read above.
+	WITH micro_state SELECT cp_read_addr <=
+		cp_prim(3 downto 0)            WHEN cp_dsp,
+		fline_opcode_latch(3 downto 0) WHEN cp_eat,
+		'0' & fline_opcode_latch(2 downto 0) WHEN OTHERS;
+	cp_read_data <= regfile(conv_integer(cp_read_addr));
 	cp_part  <= "100" WHEN cp_len(7 downto 2) /= "000000" ELSE cp_len(2 downto 0);
 	cp_psize <= "10" WHEN cp_len(7 downto 2) /= "000000" ELSE
 	            "01" WHEN cp_len(1) = '1' ELSE "00";
@@ -4241,7 +4251,7 @@ PROCESS (clk)
 	END PROCESS;
 
 	-- the coprocessor's register writes, at the edge that ends the state
-	PROCESS (micro_state, fline_opcode_latch, cp_ea, cp_anew, cp_mmbase, cp_mm, cp_mmcnt, cp_prim, data_read, regfile, cp_bf_now)
+	PROCESS (micro_state, fline_opcode_latch, cp_ea, cp_anew, cp_mmbase, cp_mm, cp_mmcnt, cp_prim, data_read, cp_read_data, cp_bf_now)
 		VARIABLE n : std_logic_vector(3 downto 0);
 	BEGIN
 		n := fline_opcode_latch(3 downto 0);
@@ -4264,14 +4274,14 @@ PROCESS (clk)
 			-- cpScc to Dn: the low byte, all ones or zero (B3)
 			cp_reg_we <= '1';
 			cp_reg_n <= '0' & n(2 downto 0);
-			cp_reg_d <= regfile(conv_integer('0' & n(2 downto 0)));
+			cp_reg_d <= cp_read_data;
 			cp_reg_d(7 downto 0) <= (others => cp_prim(0));
 		ELSIF micro_state = cp_db THEN
 			-- cpDBcc, false: the counter's low word less one (B3)
 			cp_reg_we <= '1';
 			cp_reg_n <= '0' & n(2 downto 0);
-			cp_reg_d <= regfile(conv_integer('0' & n(2 downto 0)));
-			cp_reg_d(15 downto 0) <= regfile(conv_integer('0' & n(2 downto 0)))(15 downto 0) - 1;
+			cp_reg_d <= cp_read_data;
+			cp_reg_d(15 downto 0) <= cp_read_data(15 downto 0) - 1;
 		ELSIF micro_state = cp_rdreg THEN
 			-- a register destination (5.7): Dn takes the low byte or word, An
 			-- a sign-extended one
@@ -4286,7 +4296,7 @@ PROCESS (clk)
 					cp_reg_d <= data_read;
 				END IF;
 			ELSE
-				cp_reg_d <= regfile(conv_integer(n));
+				cp_reg_d <= cp_read_data;
 				IF cp_prim(7 downto 0) = x"01" THEN
 					cp_reg_d(7 downto 0) <= data_read(7 downto 0);
 				ELSIF cp_prim(7 downto 0) = x"02" THEN
@@ -7264,7 +7274,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			 moves_writeback_pending, moves_active, pmmu_opcode, pmmu_brief, rte_format_word, rte_format_b_version_error,
 			 rte_fmt_a_replay_needed, rte_fmt_a_replay_size, mmu_restart_active,
 			 cp_prim, cp_pcdone, opcode_pc, fline_opcode_latch, fline_context_valid, clkena_lw,
-			 cp_ea_ok, cp_pv, cp_len, cp_part, cp_psize, cp_psize0, cp_data, cp_half, cp_mm, cp_mmcnt, regfile,
+			 cp_ea_ok, cp_pv, cp_len, cp_part, cp_psize, cp_psize0, cp_data, cp_half, cp_mm, cp_mmcnt, cp_read_data,
 			 cp_ss, cp_frcp, cp_badlen, cp_scc, cp_w, cp_irq_take, cp_f9, cp_nocp, cp_twait,
 			 cp_bf_now, cp_bk_st, cp_bk_ss, cp_bk_dt, cp_bk_cir, cp_bk_mem, cp_bk_off, cp_bk_wd, cp_rb, trap_mmu_berr,
 			 m851)
@@ -11146,7 +11156,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         -- conditional's only with CA = 1, 3.3)
                         cp_cir_next <= '1';
                         cp_cir_off <= "10000";
-                        cp_wdata <= regfile(conv_integer(cp_prim(3 downto 0)));
+                        cp_wdata <= cp_read_data;
                         datatype <= "10";
                         set_datatype <= "10";
                         setstate <= "11";
@@ -11238,7 +11248,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         -- read's end
                         cp_cir_next <= '1';
                         cp_cir_off <= "10000";
-                        cp_wdata <= regfile(conv_integer(fline_opcode_latch(3 downto 0)));
+                        cp_wdata <= cp_read_data;
                         datatype <= cp_psize0;
                         set_datatype <= cp_psize0;
                         IF cp_prim(13) = '0' THEN
@@ -11763,7 +11773,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- cpDBcc, false: Dn.W - 1 (at this edge); on to the
                     -- displacement's target unless it was 0 (now -1)
                     setstate <= "01";
-                    IF regfile(conv_integer('0' & fline_opcode_latch(2 downto 0)))(15 downto 0) = x"0000" THEN
+                    IF cp_read_data(15 downto 0) = x"0000" THEN
                         next_micro_state_c <= cp_done;
                     ELSE
                         next_micro_state_c <= cp_bcc;
