@@ -94,7 +94,8 @@ set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to emu|pll|pll_inst|
 set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to emu|pll|pll_inst|altera_pll_i|outclk_wire[1]
 set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to emu|pll|pll_inst|altera_pll_i|outclk_wire[2]
 
-source sys/sys.tcl
+# sys/sys.tcl with the scaler DDR3 port held shut through the first reset
+source configs/framework.tcl
 source sys/sys_analog.tcl
 source files.qip
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top
