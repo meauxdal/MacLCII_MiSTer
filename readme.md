@@ -56,12 +56,7 @@ Images use a raw SCSI format (same as the SCSI2SD project, documented
 `.img`, or `.hda` extension. The SCSI disk is writable; data written from within the OS is
 persisted to the image file.
 
-Booting and a full System 6.0.8 install to SCSI have been verified. A blank 20 MB image with
-a partition table and SCSI driver is included as `releases/empty_hdd.zip`; a matching image is
-also available from the
-[MacPlus core releases](https://github.com/MiSTer-devel/MacPlus_MiSTer/tree/master/releases).
-A tool to create hard-disk images (with driver and partition table) is available
-[here](https://diskjockey.onegeekarmy.eu/).
+Booting and a full System 6.0.8 install to SCSI have been verified. A tool to create hard-disk images (with driver and partition table) is available [here](https://diskjockey.onegeekarmy.eu/).
 
 > Multiple simultaneous SCSI drives have not been tested. Expect data loss — keep backups.
 
@@ -73,13 +68,7 @@ The experimental MOOF path accepts read-only bitstreams up to 4 MiB for 400 KB a
 core accepts raw disk images (`.dsk` / `.img`), but floppy boot/read is not functional at this
 time. Use a SCSI hard-disk image instead.
 
-When floppy support is restored, raw (DiskDup) format is expected: 400k single-sided images
-must be exactly 409,600 bytes and 800k double-sided images exactly 819,200 bytes. Disk Copy 4.2
-(`.image` / `.dc42`) files are not supported directly and must be converted to raw format first.
-[**rusty-backup**](https://github.com/danifunker/rusty-backup) can handle DC42 conversion;
-other options include this
-[converter](https://www.bigmessowires.com/2013/12/16/macintosh-diskcopy-4-2-floppy-image-converter/)
-and the helper script at [releases/bin2dsk.sh](releases/bin2dsk.sh).
+When floppy support is restored, raw (DiskDup) format is expected: 400k single-sided images must be exactly 409,600 bytes and 800k double-sided images exactly 819,200 bytes. Disk Copy 4.2 (`.image` / `.dc42`) files are not supported directly and must be converted to raw format first. [**rusty-backup**](https://github.com/danifunker/rusty-backup) can handle DC42 conversion; another option is this [converter](https://www.bigmessowires.com/2013/12/16/macintosh-diskcopy-4-2-floppy-image-converter/).
 
 ## PRAM / NVRAM
 
