@@ -1,0 +1,12 @@
+v 4
+file "/mnt/c/Workspace/Git/MacLCII_MiSTer/" "rtl/tg68k/TG68KdotC_Kernel.vhd" "9f658b7202c065409c0c358262c225d2160b5728" "20261212133317.774":
+  entity tg68kdotc_kernel at 108( 4780) + 0 on 51;
+  architecture logic of tg68kdotc_kernel at 392( 20583) + 0 on 52;
+file "/mnt/c/Workspace/Git/MacLCII_MiSTer/" "rtl/tg68k/TG68K_ALU.vhd" "c6518bb602e9f1d4824fbf2d98f08753fab56e94" "20261212133317.667":
+  entity tg68k_alu at 24( 1740) + 0 on 47;
+  architecture logic of tg68k_alu at 85( 4204) + 0 on 48;
+file "/mnt/c/Workspace/Git/MacLCII_MiSTer/" "rtl/tg68k/TG68K_Pack.vhd" "14420c4db4f27cdf19330c1ebc05b13bd364bd79" "20261212133317.626":
+  package tg68k_pack at 23( 1739) + 0 on 46;
+file "/mnt/c/Workspace/Git/MacLCII_MiSTer/" "rtl/tg68k/TG68K_PMMU_030.vhd" "e5efb93864c221bfc49ad6e2f4fc470d79ddb9ba" "20261212133317.707":
+  entity tg68k_pmmu_030 at 20( 1388) + 0 on 49;
+  architecture rtl of tg68k_pmmu_030 at 114( 6975) + 0 on 50;

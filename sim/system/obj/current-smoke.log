@@ -1,0 +1,99 @@
+ROM releases/boot0.rom: 35c28f5f
+1 ms: 0 instructions, pc 00000000; egret reset 1 port C 00 pc 1dd1; cpu reset_n 0
+2 ms: 0 instructions, pc 00000000; egret reset 1 port C 00 pc 1219; cpu reset_n 0
+3 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+4 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+5 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+6 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+7 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+8 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+9 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+10 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+11 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+12 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+13 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+14 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+15 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+16 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+17 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+18 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+19 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+20 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+21 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+22 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+23 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+24 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+25 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+26 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+27 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+28 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+29 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+30 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+31 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+32 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 128d; cpu reset_n 0
+33 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+34 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+35 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+36 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+37 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+38 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+39 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+40 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+41 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+42 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+43 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+44 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+45 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+46 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+47 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+48 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+49 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+50 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+51 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+52 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+53 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+54 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+55 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+56 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+57 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+58 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+59 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+60 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+61 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1ded; cpu reset_n 0
+62 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+63 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+64 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+65 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1deb; cpu reset_n 0
+66 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de8; cpu reset_n 0
+67 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dea; cpu reset_n 0
+68 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1dec; cpu reset_n 0
+69 ms: 0 instructions, pc 00000000; egret reset 1 port C f7 pc 1de9; cpu reset_n 0
+69696000 ns: bus error at 50f21c00 fc 5, insn 00003124
+69891000 ns: bus error at 00022000 fc 7, insn 00003a8a
+70 ms: 524 instructions, pc 00a03cf6; egret reset 0 port C f7 pc 1ded; cpu reset_n 1
+70510000 ns: bus error at 50f21c00 fc 5, insn 00a03124
+70711000 ns: bus error at 00022000 fc 7, insn 00a03a8a
+70776000 ns: bus error at 50fc0000 fc 5, insn 00a463d4
+70871000 ns: bus error at 00022000 fc 7, insn 00a03a8a
+70973000 ns: bus error at 00022000 fc 7, insn 00a03a8a
+71 ms: 2047 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 1e7e; cpu reset_n 1
+72 ms: 3620 instructions, pc 00a14e9e; egret reset 0 port C f7 pc 1e4e; cpu reset_n 1
+73 ms: 5195 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 119d; cpu reset_n 1
+74 ms: 6768 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 119a; cpu reset_n 1
+75 ms: 8343 instructions, pc 00a14e9e; egret reset 0 port C f7 pc 1214; cpu reset_n 1
+76 ms: 9917 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 1144; cpu reset_n 1
+77 ms: 11462 instructions, pc 00a14e9e; egret reset 0 port C f7 pc 119f; cpu reset_n 1
+78 ms: 12985 instructions, pc 00a14e6a; egret reset 0 port C f7 pc 1596; cpu reset_n 1
+79 ms: 14510 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 119b; cpu reset_n 1
+80 ms: 16028 instructions, pc 00a14e9e; egret reset 0 port C f7 pc 119d; cpu reset_n 1
+80123000 ns: bus error at 50f21c00 fc 5, insn 00a03124
+80308000 ns: bus error at 00022000 fc 7, insn 00a03a8a
+81 ms: 17504 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 14cb; cpu reset_n 1
+82 ms: 19021 instructions, pc 00a14e9c; egret reset 0 port C f7 pc 1ad1; cpu reset_n 1
+83 ms: 20552 instructions, pc 00a14e9e; egret reset 0 port C f7 pc 1154; cpu reset_n 1
+84 ms: 22549 instructions, pc 00a46af0; egret reset 0 port C f7 pc 1063; cpu reset_n 1
+85 ms: 26236 instructions, pc 00a46af6; egret reset 0 port C f7 pc 105b; cpu reset_n 1
+- sim/system/tb_lcii.sv:152: Verilog $finish
+- S i m u l a t i o n   R e p o r t: Verilator 5.032 2025-01-01
+- Verilator: $finish at 85ms; walltime 18.509 s; speed 4.603 ms/s
+- Verilator: cpu 18.467 s on 1 threads; alloced 156 MB

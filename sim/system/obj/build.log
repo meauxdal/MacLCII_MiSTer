@@ -1,0 +1,6 @@
+make: Entering directory '/home/elle/.cache/lcii_tb'
+make: Nothing to be done for 'default'.
+make: Leaving directory '/home/elle/.cache/lcii_tb'
+- V e r i l a t i o n   R e p o r t: Verilator 5.032 2025-01-01 rev (Debian 5.032-1)
+- Verilator: Built from 0.000 MB sources in 0 modules, into 0.000 MB in 0 C++ files needing 0.000 MB
+- Verilator: Walltime 0.302 s (elab=0.000, cvt=0.000, bld=0.029); cpu 0.016 s on 16 threads; alloced 7.000 MB
