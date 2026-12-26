@@ -1,5 +1,5 @@
 -- scsi_trace.lua — one-pass MAME ground-truth capture for the 7.x boot death
--- at dack_beats=14592 (docs/handoff_mame_trace_71boot.md, Runs 1-4 combined).
+-- at dack_beats=14592.
 --
 -- Installs, on maincpu program space:
 --   * rw tap on $8-$B            : bus-error vector traffic. Writes = the ROM
@@ -29,7 +29,7 @@
 -- Run:  verilator/mame/run_mame.sh -hard disk.hd -autoboot_script \
 --         verilator/mame/scsi_trace.lua  (plus -snapname/-snapshot_directory)
 --
--- Gotchas honored (docs/mame_compare.md): install taps on first
+-- Gotchas honored: install taps on first
 -- register_frame_done; keep tap refs in a table; write to a file, flushed
 -- per frame (NOT per line — the DACK window sees millions of accesses).
 

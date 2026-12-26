@@ -2,7 +2,7 @@
 --
 -- Installs a read and/or write tap on the maincpu (68020) program space over an
 -- address range and logs frame / PC / offset / data to a file.  Use it to learn
--- what value MAME's hardware returns where our core diverges (see docs/mame_compare.md).
+-- what value MAME's hardware returns where our core diverges.
 --
 -- Configure via environment variables (all optional):
 --   TAP_LO    : range low  (hex or dec), default 0xf40000  (VRAM top-left)
@@ -14,7 +14,7 @@
 --
 -- Run via:  run_mame.sh -autoboot_script verilator/mame/tap.lua
 --
--- GOTCHAS (the reason this script exists — see docs/mame_compare.md):
+-- GOTCHAS (the reason this script exists):
 --  * Install the tap on the FIRST register_frame_done, NOT machine_reset /
 --    register_start: those fire before the autoboot script is loaded, so the
 --    tap never installs (silent 0 hits).

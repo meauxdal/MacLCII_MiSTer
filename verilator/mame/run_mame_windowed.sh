@@ -5,7 +5,7 @@
 # WINDOWED + throttled + mouse, so you can drive the Monitors control panel. The
 # depth you pick persists (MAME nvram/maclc/egret + the CHD diff/), so the next
 # HEADLESS capture (run_mame.sh ... vram_extent.lua / snap.lua) comes up at that
-# depth. See docs/video_oracle_maclc.md.
+# depth.
 #
 # Usage:
 #   verilator/mame/run_mame_windowed.sh                 # boot System 6.0.8 HD

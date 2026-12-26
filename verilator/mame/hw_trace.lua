@@ -1,6 +1,6 @@
 -- hw_trace.lua — one-pass MAME ground-truth capture of the LC's non-SCSI
 -- hardware traffic during early boot (companion to scsi_trace.lua; same
--- buffering/install gotchas honored — see docs/mame_compare.md).
+-- buffering/install gotchas honored).
 --
 -- Captures, on maincpu program space (addresses from maclc.cpp / v8.cpp):
 --   * VIA1   $F00000-$F01FFF : every WRITE logged (reg decode (a>>9)&0xF,

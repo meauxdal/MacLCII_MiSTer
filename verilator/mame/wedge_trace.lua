@@ -1,5 +1,5 @@
 -- wedge_trace.lua — MAME ground truth for the 7.x "Welcome to Macintosh"
--- async-driver wedge (docs/handoff_welcome_wedge_2026-06-12.md, Q1-Q5).
+-- async-driver wedge.
 --
 -- The FPGA core wedges in System code spinning on a RAM flag:
 --     $8AA38: 4A2A 060A  tst.b $060A(A2)
@@ -32,14 +32,14 @@
 --      On first pattern match the surrounding code (match-0x2E0..match+0x41F)
 --      is hexdumped to the log as MEM lines (disassemble with unidasm).
 --
--- Run (mirrors docs/mame_trace_71boot_results.md):
+-- Run:
 --   MAME=~/repos/mame/maclc ROMPATH=~/repos/mame/roms RAMSIZE=10M \
 --   TR_OUT=/tmp/wedge_71.txt \
 --   verilator/mame/run_mame.sh -hard /tmp/MacLC_7-1.hd \
 --     -autoboot_script verilator/mame/wedge_trace.lua \
 --     -snapshot_directory /tmp/wedge_snap_71
 --
--- Gotchas honored (docs/mame_compare.md): install taps on first
+-- Gotchas honored: install taps on first
 -- register_frame_done; keep tap refs in tables; RAM taps reinstalled
 -- periodically (v8.cpp install_ram/rom remaps silently kill them); buffered
 -- writes flushed per frame.

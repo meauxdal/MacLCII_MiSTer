@@ -68,6 +68,7 @@ generic(
 		bf_width					: in std_logic_vector(5 downto 0);
 		bf_ffo_offset			: in std_logic_vector(31 downto 0);
 		bf_loffset				: in std_logic_vector(4 downto 0);
+		beat_step				: in std_logic_vector(2 downto 0) := "010";	-- the address step to the operand's next beat (SE30_PLAN.md 1.15)
 
 		-- BUG #397: Restore CCR on RTE format error
 		restore_ccr				: in std_logic := '0';
@@ -632,7 +633,7 @@ PROCESS (OP2out, reg_QB, opcode, OP1out, OP1in, exe_datatype, addsub_q, execOPC,
 -- addsub
 -----------------------------------------------------------------------------
 PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype, exec, addsub_a, addsub_b, opaddsub,
-	     notaddsub_b, add_result, c_in, sndOPC, non_aligned, check_aligned)
+	     notaddsub_b, add_result, c_in, sndOPC, non_aligned, check_aligned, beat_step)
 	BEGIN
 		addsub_a <= OP1out;
 		IF exec(get_bfoffset)='1' THEN	
@@ -685,6 +686,10 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 					ELSE
 						addsub_b <= "00000000000000000000000000000100";
 					END IF;
+			ELSIF long_start='1' THEN
+				-- the step to the operand's next beat: the bytes this one moved
+				-- (SE30_PLAN.md 1.15 item 4; a constant 2 before)
+				addsub_b <= "00000000000000000000000000000" & beat_step;
 			ELSE
 				addsub_b <= "00000000000000000000000000000010";
 			END IF;
@@ -695,20 +700,36 @@ PROCESS (OP1out, OP2out, execOPC, Flags, long_start, movem_presub, exe_datatype,
 			opaddsub <= exec(addsub);
 		END IF;
 
-		-- patch for un-aligned movem --mikej
-		if exec(movem_action)='1' OR check_aligned='1' then
-		  if (movem_presub = '0') then -- up
-			if (non_aligned = '1') and (long_start = '0') then -- hold
-			  addsub_b <= (others => '0');
+		-- MOVEM's step to the next register, on a register's last beat
+		-- (long_start='0' here means "the operand's last beat", memmaskmux(3)):
+		-- up, the bytes that beat moved; predecrement, back over them and
+		-- over one more operand, 2 x size - those bytes. The constants above
+		-- (+2 up, -6 for a long down) are this rule for the 16-bit shape,
+		-- whose last beat of a long is always two bytes at A+2; on the
+		-- 32-bit port a long moves in one beat at A, and +2 put the next
+		-- register at A+2 - the ROM's RAM data-bus test (MOVEM.L D0-D1,(A0))
+		-- failed on the board with it (SE30_PLAN.md 3.8 item 23). Odd
+		-- addresses need nothing more: every beat steps by what it moved.
+		-- CHK2/CMP2's bound pair (check_aligned) takes the same rule, up.
+		if exec(movem_action)='1' then
+		  if long_start = '0' then
+			if movem_presub = '0' then
+			  addsub_b <= "00000000000000000000000000000" & beat_step;
+			elsif exe_datatype = "10" then
+			  addsub_b <= "00000000000000000000000000001000" - ("00000000000000000000000000000" & beat_step);
+			else
+			  addsub_b <= "00000000000000000000000000000100" - ("00000000000000000000000000000" & beat_step);
 			end if;
-		  else
-			if (non_aligned = '1') and (long_start = '0') then
-			  if (exe_datatype = "10") then
-				addsub_b <= "00000000000000000000000000001000";
-			  else
-				addsub_b <= "00000000000000000000000000000100";
-			  end if;
-			end if;
+		  end if;
+		-- CHK2/CMP2: from the lower bound's last beat to the upper bound, the
+		-- bytes that beat moved. The default +2 is the 16-bit shape's; on the
+		-- 32-bit port a misaligned bound's last beat moves 1 to 3 bytes, and
+		-- +2 read the upper bound from the wrong address (the integer corpus,
+		-- SE30_PLAN.md 1.18.6: CHK2.W/.L with bounds at an address = 3 mod 4).
+		-- No predecrement form exists (control addressing only).
+		elsif check_aligned='1' then
+		  if long_start = '0' then
+			addsub_b <= "00000000000000000000000000000" & beat_step;
 		  end if;
 		end if;
 
@@ -810,6 +831,8 @@ PROCESS (clk, exe_opcode, OP1out, OP2out, reg_QB, one_bit_in, bchg, bset, bit_Nu
 PROCESS (clk, mux, mask, bitnr, bf_ins, bf_bchg, bf_bset, bf_exts, bf_shift, inmux0, inmux1, inmux2, inmux3, bf_set2, OP1out, OP2out, 
 			result_tmp, bf_ext_in, mask_not_zero, exec, shift, datareg, bf_NFlag, result, reg_QB, unshifted_bitmask, bf_d32, bf_s32, 
 			shifted_bitmask, bf_loffset, bitmaskmux0, bitmaskmux1, bitmaskmux2, bitmaskmux3, bf_width)
+	VARIABLE sign_byte : std_logic_vector(1 downto 0);
+	VARIABLE sign_index : std_logic_vector(5 downto 0);
 	BEGIN
 		IF rising_edge(clk) THEN		
 			IF clkena_lw = '1' THEN
@@ -861,7 +884,17 @@ PROCESS (clk, mux, mask, bitnr, bf_ins, bf_bchg, bf_bset, bf_exts, bf_shift, inm
 			END IF;	
 		END LOOP;
 		
-		bf_NFlag <= datareg(conv_integer(bf_width));
+		-- Select N in parallel with the field shifter and mask. The width
+		-- encodes the last included bit, so masking never clears this bit.
+		-- Undo the 32-bit byte rotation first, then the fine shift into
+		-- the 40-bit input. Only the byte addition wraps at 32 bits.
+		sign_byte := bf_width(4 downto 3) + bf_shift(4 downto 3);
+		sign_index := ('0' & sign_byte & bf_width(2 downto 0)) + ("000" & bf_shift(2 downto 0));
+		IF bf_ins='1' THEN
+			bf_NFlag <= reg_QB(conv_integer(bf_width(4 downto 0)));
+		ELSE
+			bf_NFlag <= shift(conv_integer(sign_index));
+		END IF;
 		IF bf_exts='1' AND bf_NFlag='1' THEN
 			bf_datareg <= datareg OR unshifted_bitmask;
 		ELSE	
@@ -1404,15 +1437,17 @@ PROCESS (clk, Reset, exe_opcode, exe_datatype, Flags, last_data_read, OP2out, OP
 				ELSIF Z_error='1' THEN
 					IF micro_state = trap0 THEN
 						IF CPU(1)='1' THEN
-							IF div_word_latched='1' THEN
-								IF div_signed_latched='0' THEN
-									Flags(3 downto 0) <= divu_divzero_flags_68020(div_dividend_latched(47 downto 16), true);
-								ELSE
-									Flags(3 downto 0) <= divs_divzero_flags_68020(Flags(3 downto 0));
-								END IF;
-							ELSIF div_signed_latched='0' THEN
-								Flags(3 downto 0) <= divu_divzero_flags_68020(div_dividend_latched(31 downto 0), false);
-							ELSE
+							-- MC68030: real silicon leaves the CCR COMPLETELY UNCHANGED on an
+							-- UNSIGNED divide-by-zero. Adjudicated on a Macintosh IIcx
+							-- (SingleStepTests maciicx_cpu_2026-06-13, re-read 2026-08-15): all
+							-- four zero-divide rows preserve the pre-trap CCR, including
+							-- DIVU.L with a NONZERO dividend (D0=$100 -> CCR stays $04), which
+							-- refutes the WinUAE dividend-derived N/Z + V=1 model this block
+							-- used to apply (divu_divzero_flags_68020, kept above for
+							-- reference). Musashi/MAME agree (flags untouched). DIVS keeps the
+							-- WinUAE forced N=0/Z=1/C=0/V-kept model - indistinguishable from
+							-- "unchanged" on every silicon row captured so far.
+							IF div_signed_latched='1' THEN
 								Flags(3 downto 0) <= divs_divzero_flags_68020(Flags(3 downto 0));
 							END IF;
 						ELSE

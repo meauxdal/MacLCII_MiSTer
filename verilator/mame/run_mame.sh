@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # run_mame.sh — run MAME's `maclc` headless as ground truth for the LC core.
-# See docs/mame_compare.md for the full compare-with-MAME process.
 #
 # Usage:
 #   verilator/mame/run_mame.sh [extra mame args...]

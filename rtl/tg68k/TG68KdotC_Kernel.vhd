@@ -99,6 +99,12 @@
 -- MULS.L, MULU.L
 -- extb.l
 
+-- KNOWN LIMITATION (MacSE30_MiSTer, see TG68K_030_changelog.md "Known open"): an RTE with DF set
+-- re-executes the whole instruction (the 68030 reruns only the faulted cycle, UM 8.2.3), and an FPU
+-- operand split across the faulting page reruns its first cycle - earlier accesses go out again.
+-- Harmless for RAM; loses data if one was an I/O read with a side effect (a FIFO, a read-to-clear
+-- flag) under virtual memory - e.g. an Amiga running VMM, NetBSD or Linux. Not fixed yet.
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.std_logic_unsigned.all;
@@ -114,18 +120,47 @@ entity TG68KdotC_Kernel is
 		BitField : integer := 2;			--0=>no,			1=>yes,				2=>switchable with CPU(1) 
 		
 		BarrelShifter : integer := 1;		--0=>no,			1=>yes,				2=>switchable with CPU(1)  
-		MUL_Hardware : integer := 1		--0=>no,			1=>yes,  
+		MUL_Hardware : integer := 1;	--0=>no,			1=>yes,
+		CPU020 : integer := 0;			--1=>with CPU "10", a 68020 with no 68851 (the
+											--   Macintosh II): CpID 0 is F-line, CACR has
+											--   the 020's four bits.  The PMMU stays reset.
+		PMMU : integer := 1;			--0 (CPU020 only)=>the PMMU left out, for a 68020
+											--   that never has a 68851 (the LC): every address
+											--   passes through and PMMU851 is ignored.
+		DATA_WIDTH : integer := 16		--16=>the 68000-shaped bus (two bytes a beat); 32=>the 68030's,
+											--   dynamic bus sizing by DSACK (SE30_PLAN.md 1.15)
 		);
 	port(clk						: in std_logic;
 		nReset					: in std_logic;			--low active
 		clkena_in				: in std_logic:='1';
-		data_in					: in std_logic_vector(15 downto 0);
+		-- TRUE ready-ack qualifier for the current bus beat. cpu_wrapper
+		-- releases clkena_in on pmmu_fault so the exception can dispatch;
+		-- such force-completed beats carry stale bus garbage. beat_valid='0'
+		-- marks them: the core advances but consumes NO data (stream latches,
+		-- extension capture, directPC, opcode retire all gate on it).
+		-- Defaults to '1' so instantiations without a wrapper qualifier keep
+		-- the historical behavior.
+		beat_valid				: in std_logic:='1';
+		data_in					: in std_logic_vector(DATA_WIDTH-1 downto 0);
+		-- 68030 bus (DATA_WIDTH=32): the port's width, as the DSACK1/DSACK0 pins read
+		-- in the clock clkena_in acknowledges the beat - "10" 8-bit, "01" 16-bit,
+		-- "00" 32-bit ("11", no acknowledge yet, is taken as 32-bit). Ignored
+		-- by the 16-bit shape.
+		dsack						: in std_logic_vector(1 downto 0):="00";
 		IPL						: in std_logic_vector(2 downto 0):="111";
 		IPL_autovector			: in std_logic:='0';
 		berr						: in std_logic:='0';					-- only 68000 Stackpointer dummy
 		CPU						: in std_logic_vector(1 downto 0);  -- 00->68000  01->68010  10->68030 (with PMMU)
+		-- CPU020: a 68851 is fitted (the Mac II's OSD option "MMU: 68851").  The
+		-- CpID 0 general instructions (F000-F03F) then reach the PMMU with the
+		-- 68851's additions A/UX uses: PMOVE with Dn, An, (An)+, -(An) and
+		-- #imm (TC), PFLUSHS (modes 101/111) and PFLUSHR (An); TT0/TT1 are
+		-- F-line.  Every other CpID 0 form stays F-line.  Ignored without CPU020.
+		PMMU851					: in std_logic:='0';
 		addr_out					: out std_logic_vector(31 downto 0);
-		data_write				: out std_logic_vector(15 downto 0);
+		addr_log_out				: out std_logic_vector(31 downto 0);  -- the access's logical address, beside addr_out's physical one: the 68030's caches are logically tagged (SE30_PLAN.md 1.16)
+		data_write				: out std_logic_vector(DATA_WIDTH-1 downto 0);
+		siz						: out std_logic_vector(1 downto 0);	-- SIZ1 SIZ0: bytes remaining, UM Table 7-2
 		nWr						: out std_logic;
 		nUDS						: out std_logic;
 		nLDS						: out std_logic;
@@ -134,6 +169,7 @@ entity TG68KdotC_Kernel is
 		nResetOut				: out std_logic;
 		FC							: out std_logic_vector(2 downto 0);
 		clr_berr					: out std_logic;
+		cp_berr_ack				: out std_logic;		-- a bus error the coprocessor interface took as no coprocessor (7d B5)
 -- for debug
 		skipFetch				: out std_logic;
 		regin_out				: out std_logic_vector(31 downto 0);
@@ -160,6 +196,9 @@ entity TG68KdotC_Kernel is
 		pmmu_addr_log			: out std_logic_vector(31 downto 0);
 		pmmu_addr_phys			: out std_logic_vector(31 downto 0);
 		pmmu_cache_inhibit		: out std_logic;
+		rmc_out					: out std_logic;  -- a locked TAS/CAS/CAS2 data cycle (pmmu_rmw): the 68030 data cache forces its read to miss (SE30_PLAN.md 1.16.2)
+		wronly_rd_out			: out std_logic;  -- the destination read of CLR, Scc, MOVE from SR/CCR: a 68030 runs none (SE30_PLAN.md 1.17.2)
+		dib_sub_out				: out std_logic;  -- this data beat is one a bus-error handler completed in software (UM 8.2.2): answered without a bus cycle (SE30_PLAN.md 1.18)
 -- Cache operation address (68030)
 		cache_op_addr			: out std_logic_vector(31 downto 0);
 -- PMMU walker memory interface (68030) - connects to real memory via cpu_wrapper
@@ -207,6 +246,11 @@ entity TG68KdotC_Kernel is
 		debug_fline_context_valid : out std_logic;
 		debug_trap_1111 : out std_logic;
 		debug_trapmake : out std_logic;
+		-- SE/30: one clk as an exception's vector fetch step (trap3) advances -
+		-- once per exception, interrupts included; debug_trap_vector holds its
+		-- vector address then (SE30_PLAN.md 5.12.12 item 8, the PEXC/PTRP probes)
+		debug_exc_take : out std_logic;
+		debug_opcode_pc : out std_logic_vector(31 downto 0);   -- the opcode's address (the PC an F-line stacks)
 		debug_pmmu_brief : out std_logic_vector(15 downto 0);
 -- DEBUG: Address computation diagnosis
 		debug_use_base : out std_logic;
@@ -229,6 +273,7 @@ entity TG68KdotC_Kernel is
 		debug_pmmu_ea_mode_latched : out std_logic_vector(5 downto 0);
 		debug_exec_direct_delta : out std_logic;
 		debug_exec_directPC : out std_logic;
+		debug_bus_beat_poisoned : out std_logic;
 		debug_exec_mem_addsub : out std_logic;
 		debug_set_addrlong : out std_logic;
 		debug_mdelta_src : out std_logic_vector(7 downto 0);
@@ -284,6 +329,8 @@ entity TG68KdotC_Kernel is
 		debug_pmmu_fault_rw : out std_logic;
 		debug_pmmu_fault_is_insn : out std_logic;
 		debug_pmmu_fault_fc : out std_logic_vector(2 downto 0);
+		debug_pmmu_fault_addr  : out std_logic_vector(31 downto 0);  -- SE/30 PBER: the faulting logical address
+		debug_pmmu_fault_mmusr : out std_logic_vector(15 downto 0);  -- SE/30 PBER: its status, MMUSR-coded
 		-- Format Error debug latch: captures key state when trap_format_error fires
 		debug_trap_format_error : out std_logic;
 		debug_format_error_rte_word : out std_logic_vector(15 downto 0);
@@ -331,10 +378,14 @@ entity TG68KdotC_Kernel is
 		debug_rte_mmu_fix_ssw    : out std_logic_vector(15 downto 0);
 		debug_rte_mmu_fix_opcode : out std_logic_vector(15 downto 0);
 		debug_rte_mmu_fix_write  : out std_logic;
+		debug_rte_fmt_a_state1 : out std_logic_vector(15 downto 0);
+		debug_rte_fmt_a_ssw : out std_logic_vector(15 downto 0);
+		debug_rte_fmt_a_fault_addr : out std_logic_vector(31 downto 0);
+		debug_rte_fmt_a_data_out : out std_logic_vector(31 downto 0);
+		debug_rte_fmt_a_replay_needed : out std_logic;
+		debug_rte_fmt_a_replay : out std_logic;  -- the replay write is under way (rte_mmu_replay): the RTRACE probe (KNOWN ISSUES 20)
 		debug_rte_format_b_version_error : out std_logic;
-		debug_berr_frame_pc      : out std_logic_vector(31 downto 0);
-		debug_exe_opcode         : out std_logic_vector(15 downto 0);
-		debug_berr_opcode        : out std_logic_vector(15 downto 0)
+		debug_pflush : out std_logic_vector(41 downto 0)  -- {a PFLUSH issued (its request), MODE, MASK, FC, EA}: JTRACE (KNOWN ISSUES 22)
 			);
 end TG68KdotC_Kernel;
 
@@ -367,9 +418,6 @@ architecture logic of TG68KdotC_Kernel is
 	signal exe_pc				: std_logic_vector(31 downto 0);--TH
 	signal opcode_pc			: std_logic_vector(31 downto 0);
 	signal last_opc_pc		: std_logic_vector(31 downto 0);--TH
-	-- End-of-instruction PC captured during operand setup, for the bus-error
-	-- stack frame (Format-$B continue-past fix). See the latch + use below.
-	signal instr_boundary_pc	: std_logic_vector(31 downto 0) := (others => '0');
 	signal last_opc_read		: std_logic_vector(15 downto 0);
 	signal registerin			: std_logic_vector(31 downto 0);
 	signal reg_QA				: std_logic_vector(31 downto 0);
@@ -383,7 +431,69 @@ architecture logic of TG68KdotC_Kernel is
    
 	signal regin				: std_logic_vector(31 downto 0);
 	type   regfile_t is array(0 to 15) of std_logic_vector(31 downto 0);
+	-- a load's value and byte lanes (31-16, 15-8, 7-0): An takes all of it
+	-- sign-extended, Dn only the operand's bytes
+	function load_ext(size : std_logic_vector(1 downto 0); d : std_logic_vector(31 downto 0)) return std_logic_vector is
+	begin
+		case size is
+			when "00"   => return (31 downto 8 => d(7)) & d(7 downto 0);
+			when "01"   => return (31 downto 16 => d(15)) & d(15 downto 0);
+			when others => return d;
+		end case;
+	end function;
+	function load_lanes(size : std_logic_vector(1 downto 0); an : std_logic) return std_logic_vector is
+	begin
+		if an = '1' or size(1) = '1' then return "111";
+		elsif size(0) = '1' then return "011";
+		else return "001";
+		end if;
+	end function;
 	signal regfile				: regfile_t := (OTHERS => (OTHERS => '0')); -- mikej stops sim X issues;
+	-- MMU RESTART (MMU_RESTART_DESIGN.md phase 1): MC68060-style instruction
+	-- restart for PMMU DATA faults that are not Format-$A/LASTWRITE-eligible
+	-- (reads, mid-MOVEM writes).  regfile_shadow snapshots the merged register
+	-- file at each instruction's decodeOPC edge (capturing the previous
+	-- instruction's same-edge deferred writeback); on fault dispatch the whole
+	-- file is rolled back so plain RTE (NetBSD demand paging) re-executes the
+	-- instruction with clean state.  LASTWRITE write faults keep the replay path.
+	signal regfile_shadow		: regfile_t := (OTHERS => (OTHERS => '0'));
+	signal flags_shadow		: std_logic_vector(7 downto 0) := (OTHERS => '0');
+	signal flags_shadow_take	: std_logic := '0';  -- the edge after a decode: take flags_shadow (the data-fault sweep)
+	signal flags_shadow_now	: std_logic_vector(7 downto 0);  -- flags_shadow, or Flags on the edge it is taken
+	signal berr_restart_pc		: std_logic_vector(31 downto 0) := (OTHERS => '0');
+	signal mmu_restart_pending	: std_logic;  -- armed at data-fault first-fire, cleared at dispatch
+	signal mmu_restart_restore	: std_logic;  -- re-applies the rollback one edge after dispatch (straggler writeback)
+	signal mmu_restart_active	: std_logic;  -- combinational: pending OR same-edge (undispatched) restart fault
+	signal mmu_restart_restore_now	: std_logic;  -- same-edge rollback request plus the one-edge hold
+	signal berr_read_ccr_restore	: std_logic;  -- KNOWN ISSUES 46: an external bus error on a data read rolls the CCR back
+	signal berr_ccr_pend		: std_logic := '0';  -- held from the dispatch through the frame's stacking
+	signal berr_ccr_val		: std_logic_vector(7 downto 0) := (OTHERS => '0');  -- the CCR before the instruction
+	signal pmmu_fault_restart_live	: std_logic;
+	signal insn_fetch_consumer	: std_logic;  -- decode is consuming the in-flight stream fetch (extension/immediate)
+	signal stream_word_take	: std_logic;  -- a state "00" cycle that consumes its stream word (not readahead)
+	signal stream_take_bad	: std_logic;  -- ... and the word is a fault-released beat's garbage (KNOWN ISSUES 22)
+	signal brdisp_take	: std_logic;  -- a word branch's displacement fetched as a fault-released beat (KNOWN ISSUES 29)
+	signal brdisp_bad	: std_logic := '0';  -- ... held until the instruction ends or the restart dispatches
+	signal full_ext_step	: std_logic;  -- the AnXn1 step of a full-format extension word (KNOWN ISSUES 25)
+	signal full_ext_state	: std_logic;  -- a full-format EA's own states: their "00" cycles are not counted one by one
+	signal full_ext_bytes	: std_logic_vector(3 downto 0);  -- its bd and od words, in bytes (UM 2.2)
+	signal full_bd_bytes, full_od_bytes : std_logic_vector(3 downto 0);
+	signal ifetch_late_arm	: std_logic;  -- a pending consumer-less fetch fault's word is now used: restart
+	signal berr_stack_fetch_squash	: std_logic;  -- bus-error frame push/vector states: suppress parasitic stale-PC prefetch
+	signal rte_b_resume_refetch	: std_logic := '0';  -- after a $B-frame RTE: first opcode retire must come from a FRESH fetch
+	-- Init '1': the reset bootstrap retires PRESET buffer values (opcode
+	-- 2E79 / last_opc_read 4EF9) through the buffered-word path before any
+	-- real fetch completes; '0' here stalls that flow and boots with A7=0.
+	signal opc_buf_valid		: std_logic := '1';  -- last_opc_read holds a beat_valid-acked word (invalid after a force-completed fetch)
+	signal mmu_restart_soft	: std_logic;  -- insn-consumer restart: arm rollback/frame WITHOUT the bus squash (the instruction must drain to the boundary so the deferred insn dispatch can fire)
+	signal soft_dead	: std_logic := '0';  -- the fetch-faulted instruction itself is still draining (mmu_restart_soft, ended at the dispatch)
+	signal restart_squash	: std_logic;  -- no bus cycle from the aborted instruction: a data fault's whole restart, a fetch fault's data cycles (KNOWN ISSUES 23)
+	signal soft_pc_dead	: std_logic := '0';  -- a JMP/JSR target taken under a fetch-fault restart: its fetch never goes out (KNOWN ISSUES 23)
+	signal pmmu_fault_restart_dispatch : std_logic;
+	-- LASTWRITE eligibility is latched at fault first-fire because the live
+	-- pmmu_fault_lastwrite_ok exclusion terms move with the pipeline.
+	signal berr_pmmu_fault_lastwrite : std_logic;
+	signal berr_pmmu_fault_from_rte_replay : std_logic; -- Saved-write cycle of a Format-A RTE
 	signal RDindex_A			: integer range 0 to 15;
 	signal RDindex_B			: integer range 0 to 15;
 	signal WR_AReg				: std_logic;
@@ -404,7 +514,6 @@ architecture logic of TG68KdotC_Kernel is
 	signal ALUout	: std_logic_vector(31 downto 0);
 	signal data_write_tmp	: std_logic_vector(31 downto 0);
 	signal data_write_muxin	: std_logic_vector(31 downto 0);
-	signal data_write_mux	: std_logic_vector(47 downto 0);
 	signal nextpass			: bit;
 	signal setnextpass		: bit;
 	signal setdispbyte		: bit;
@@ -456,6 +565,9 @@ architecture logic of TG68KdotC_Kernel is
 	signal set_exec_tas		: std_logic;
 	signal exec_cas			: std_logic;
 	signal set_exec_cas		: std_logic;
+	signal locked_rmw_active : std_logic;
+	signal pmmu_fault_effective_rw : std_logic;  -- WinUAE-parity Format $A/B: live-vs-latched RW for this fault
+	signal pmmu_fault_lastwrite_ok : std_logic;  -- WinUAE-parity Format $A/B: this write is LASTWRITE-eligible
 
 	signal exe_condition		: std_logic;
 	signal ea_only				: bit;
@@ -531,6 +643,7 @@ architecture logic of TG68KdotC_Kernel is
 	signal rte_saved_mbit   : std_logic;  -- M bit before RTE directSR updates it
 	signal rte_saved_sr_high : std_logic_vector(7 downto 0); -- SR high byte before RTE
 	signal rte_saved_a7     : std_logic_vector(31 downto 0); -- A7 before RTE frame validation
+	signal rte_a7_take      : std_logic;                     -- rte_saved_a7 from the SR read's address next
 	signal a7_is_msp        : std_logic;  -- Tracks which supervisor shadow A7 corresponds to (1=MSP, 0=ISP)
 	signal rte_saved_ccr    : std_logic_vector(7 downto 0);  -- BUG #397: CCR before RTE directSR
 	signal rte_mmu_fix_capture_active : std_logic := '0';
@@ -545,6 +658,52 @@ architecture logic of TG68KdotC_Kernel is
 	signal rte_mmu_fix_ccr_value : std_logic_vector(7 downto 0) := (others => '0');
 	signal rte_mmu_fix_dest : std_logic_vector(2 downto 0) := (others => '0');
 	signal rte_mmu_fix_size : std_logic_vector(1 downto 0) := (others => '0');
+	signal rte_mmu_fix_len  : std_logic_vector(2 downto 0) := "010";  -- committed insn byte length (2/4/6)
+	signal rte_mmu_fix_is_tst : std_logic := '0';  -- TST form: commit = CCR + skip only
+	-- DIB substitution (instruction-agnostic software completion): when a
+	-- DF-cleared read frame's opcode is NOT register-committable (memory
+	-- destinations, arithmetic-from-memory, ... - MuForce completes ANY
+	-- instruction shape), arm a one-shot {fault addr, DIB}: the plain-RTE
+	-- restart re-executes the instruction, its read REFAULTS at the same
+	-- address, and instead of dispatching we inject the DIB as the read
+	-- data - the instruction then completes naturally (its own stores,
+	-- flags, side effects). Scope: one instruction (cleared at retire).
+	-- (KNOWN ISSUES 47: the match is now the access's ordinal - dacc_*)
+	signal rte_mmu_fix_faddr	: std_logic_vector(31 downto 0) := (others => '0');
+	signal dib_sub_valid		: std_logic := '0';
+	signal dib_sub_fresh		: std_logic := '0';
+	signal bus_beat_poisoned	: std_logic := '0';
+	signal bus_datum_dirty		: std_logic := '0';  -- a beat of the CURRENT in-flight datum was released invalid
+	signal ea_to_pc_datum_invalid : std_logic := '0';  -- full-format memory-indirect pointer read was fault-released
+	signal directpc_retry_hold : std_logic := '0'; -- retry an unacknowledged directPC data beat
+	-- KNOWN ISSUES 47: the instruction's data access log.  Every data operand
+	-- an instruction moves gets an ordinal (dacc_ord, from 0 at its decode);
+	-- a read's value is logged at that ordinal.  A data fault freezes the
+	-- bank (dacc_bank swaps) with the faulted ordinal (dacc_k); a handler that
+	-- completes it (DF cleared, UM 8.2.1) has the re-executed instruction
+	-- take ordinals below k from the log and k from the DIB, with no cycle
+	-- for any of them - as the MC68030, which continues the instruction.
+	type dacc_log_t is array (0 to 63) of std_logic_vector(39 downto 0);
+	signal dacc_log			: dacc_log_t;
+	signal dacc_q			: std_logic_vector(39 downto 0);  -- the frozen bank at the current ordinal: a bit field's fifth byte, the operand
+	signal bf_ext_next		: std_logic_vector(7 downto 0);   -- the fifth byte this beat would latch (bf_ext_in)
+	-- KNOWN ISSUES 49: the faulted operand's bytes already read when a later
+	-- cycle of it faulted (a split operand's second word, a bit field's fifth
+	-- byte): the DIB supplies only the bytes remaining (UM 8.2.2)
+	signal dacc_part		: std_logic_vector(31 downto 0) := (others => '0');
+	signal dacc_rem			: integer range 0 to 5 := 4;
+	signal dacc_split		: std_logic := '0';
+	signal dacc_ord			: std_logic_vector(5 downto 0) := (others => '0');  -- this operand's ordinal (32 and up: not logged)
+	signal dacc_bank		: std_logic := '0';  -- the bank being logged; the other is frozen
+	signal dacc_wa, dacc_ra		: std_logic_vector(5 downto 0);  -- the log's write (this bank) and read (the frozen one) addresses
+	signal dacc_k			: std_logic_vector(4 downto 0) := (others => '0');  -- the frozen bank's faulted ordinal
+	signal dacc_kvalid		: std_logic := '0';  -- ... and the frozen bank is an instruction's (not a dialog's, ordinal < 32)
+	signal dacc_done		: std_logic;  -- a data operand ends now, delivered
+	signal dacc_fault		: std_logic;  -- a data operand ends now in a fault
+	signal dib_sub_data		: std_logic_vector(31 downto 0) := (others => '0');
+	signal dib_sub_hit		: std_logic;
+	signal dib_sub_rw		: std_logic := '1';  -- the completed cycle's RW: 1 a read (the DIB is its data), 0 a write (the handler did it)
+	signal dib_sub_pre		: std_logic;         -- the re-executed instruction is at the completed beat: no bus cycle (1.18)
 	signal rte_format_b_version_error : std_logic := '0';
 	signal rte_fmt_a_capture_active : std_logic := '0';
 	signal rte_fmt_a_long_index : integer range 0 to 7 := 0;
@@ -566,6 +725,14 @@ architecture logic of TG68KdotC_Kernel is
 	signal trapmake			: bit;
 	signal trapd				: bit;
 	signal trap_SR				: std_logic_vector(7 downto 0);
+	-- Frame-PC latch for short-format (writePC_add) pushes. The push mux
+	-- previously sampled the LIVE TG68_PC_add many cycles after the dispatch
+	-- decision; on hardware the adder inputs move on during the frame-push
+	-- sequence and the interrupt frame stacked PC=0 (frozen slot-watch
+	-- capture at the exec-return boundary: trap3 pushed PC-hi=0 while
+	-- TG68_PC correctly held $572C). Latched once per boundary/dispatch,
+	-- stable across trap0-6.
+	signal trap_pc_latched		: std_logic_vector(31 downto 0) := (others => '0');
 	signal make_trace			: std_logic;
 	signal make_trace_t0		: std_logic;  -- T0 change-of-flow trace mode active for current instruction
 	signal dbcc_t0_suppress	: std_logic := '0';  -- DBcc expired without branching, so no T0 trace
@@ -580,25 +747,40 @@ architecture logic of TG68KdotC_Kernel is
 	-- BUG #414/#415: Latched fault info for Format $A bus error frame
 	signal berr_fault_addr   : std_logic_vector(31 downto 0);  -- Faulting logical address
 	signal berr_frame_pc     : std_logic_vector(31 downto 0);  -- PC stacked in the 68030 bus-fault frame
+	signal berr_skip_pc      : std_logic_vector(31 downto 0) := (others => '0');  -- KNOWN ISSUES 48: the next instruction's address, frame +$30
+	signal rte_rmc_skip_pc   : std_logic_vector(31 downto 0) := (others => '0');  -- ... popped by RTE
+	signal rte_rmc_skip      : std_logic;  -- RTE of a locked cycle's frame the handler completed: resume after the instruction
+	signal trace_drop_fetch  : std_logic;  -- KNOWN ISSUES 50: a trace taken over the next opcode fetch's bus error
+	signal rmc_trace_ia      : std_logic_vector(31 downto 0) := (others => '0');  -- KNOWN ISSUES 50: the skipped CAS/TAS's address, for its trace
+	signal rmc_trace_v       : std_logic := '0';
+	signal berr_pmmu_fault_ia : std_logic_vector(31 downto 0) := (others => '0');  -- KNOWN ISSUES 53: the faulted write's instruction
+	signal berr_trace_due    : std_logic := '0';  -- KNOWN ISSUES 53: a $A frame's instruction ended with its trace due
+	signal berr_trace_dlen   : std_logic_vector(31 downto 0);  -- ... its length (the frame PC less its address)
+	signal rte_fmt_a_trace   : std_logic;  -- KNOWN ISSUES 53: the RTE of such a frame ends with that trace
+	signal stream_consumed_pc : std_logic_vector(31 downto 0) := (others => '0'); -- address of the newest stream word consumed by decode
+	signal insn_next_pc : std_logic_vector(31 downto 0) := (others => '0'); -- continuation PC of the instruction currently in execute: opcode address + 2 per consumed stream word
+	signal berr_pmmu_fault_next_pc : std_logic_vector(31 downto 0) := (others => '0'); -- insn_next_pc latched at PMMU-fault first-fire (the faulted instruction is still the executing one there)
 	signal berr_opcode_saved : std_logic_vector(15 downto 0);  -- Faulted instruction opcode for Format $B replay state
-	-- CONTINUE-PAST FIX v2 (2026-06-21): the FAULTING instruction's opcode + start PC,
-	-- latched at operand setup (setstate="01") BEFORE the data fault / prefetch advance /
-	-- 4E71 opcode-clobber. The external-data-fault frame build stacks PC = exe_pc + the
-	-- decoded instruction length (from this opcode's source EA mode) and this opcode at
-	-- $14, so a DF-cleared "continue-past" RTE resumes on the true next instruction AND
-	-- the rte_mmu_fix register writeback gate decodes the right opcode.
-	signal berr_setup_opcode : std_logic_vector(15 downto 0) := (others => '0');
-	signal berr_setup_exe_pc : std_logic_vector(31 downto 0) := (others => '0');
 	signal berr_ssw          : std_logic_vector(15 downto 0);  -- Special Status Word
 	signal berr_data_out_saved : std_logic_vector(31 downto 0);  -- Data output buffer saved at berr dispatch
+	signal berr_pmmu_write_data : std_logic_vector(31 downto 0); -- Presented write data latched at PMMU fault first-fire (data_write_muxin covers the exec(write_reg) register-forwarding path that bypasses data_write_tmp)
 	signal berr_long_frame   : std_logic;  -- MC68030 bus fault frame choice: 0=Format $A, 1=Format $B
 	signal berr_external_rw       : std_logic;                       -- BUG #431 FIX: RW latched at external BERR first-fire (state="11")
 	signal berr_external_fc       : std_logic_vector(2 downto 0);   -- BUG #431 FIX: FC latched at external BERR first-fire
 	signal berr_external_datatype : std_logic_vector(1 downto 0);   -- BUG #433b FIX: datatype latched at external BERR first-fire for SSW.SIZE
+	signal berr_external_siz      : std_logic_vector(1 downto 0);   -- SSW.SIZE: the bytes remaining at the faulted beat, as SIZ showed them (UM 8.2.1, 5.2.4; 1.18)
+	signal berr_external_rmw      : std_logic;                       -- Locked RMW state latched at external BERR first-fire
 	signal berr_pmmu_datatype     : std_logic_vector(1 downto 0);   -- PMMU datatype latched at first-fire for SSW.SIZE
+	signal berr_pmmu_beat_rem     : integer range 0 to 5 := 4;      -- the faulted beat's bytes still to go (SSW.SIZE, UM 8.2.2)
+	signal op_start_addr          : std_logic_vector(31 downto 0) := (others => '0');  -- the data operand's first beat's address
+	signal op_full                : std_logic;                      -- this beat is the operand's first (all of it to go)
+	signal fault_op_size          : integer range 1 to 4;
+	signal fault_op_off           : std_logic_vector(31 downto 0);
+	signal fault_beat_rem         : integer range 0 to 5;           -- the faulted cycle's bytes, from the fault address
 	signal berr_pmmu_fault_addr   : std_logic_vector(31 downto 0);  -- PMMU fault address latched at first-fire
 	signal berr_pmmu_fault_fc     : std_logic_vector(2 downto 0);   -- PMMU fault FC latched at first-fire
 	signal berr_pmmu_fault_rw     : std_logic;                      -- PMMU fault R/W latched at first-fire
+	signal berr_pmmu_fault_rmw    : std_logic;                      -- PMMU locked-RMW state latched at first-fire
 	signal berr_pmmu_fault_is_insn : std_logic;                     -- PMMU fault type latched at first-fire
 	signal berr_pmmu_fault_valid  : std_logic;                      -- Latched PMMU fault metadata is pending frame construction
 	signal berr_external_addr    : std_logic_vector(31 downto 0);  -- BUG #434 FIX: fault addr latched at external BERR first-fire (addr at state="00" is PC-based)
@@ -650,6 +832,48 @@ architecture logic of TG68KdotC_Kernel is
 	signal memread				: std_logic_vector(3 downto 0);
 	signal wbmemmask			: std_logic_vector(5 downto 0);
 	signal memmaskmux			: std_logic_vector(5 downto 0);
+	-- the beat engine (SE30_PLAN.md 1.15): bytes remaining, bytes this beat,
+	-- a five-byte bit field in flight, this beat's single byte on a 16-bit port
+	signal beat_rem				: integer range 0 to 5;
+	signal beat_n				: integer range 0 to 4;
+	signal beat_step			: std_logic_vector(2 downto 0);
+	signal op5					: std_logic;
+	signal op5_now				: std_logic;
+	signal op_size				: integer range 0 to 5;			-- the operand's bytes, latched at its first beat
+	signal byte_in				: std_logic_vector(7 downto 0);
+	signal bus_in				: std_logic_vector(31 downto 0);	-- the data bus, lane 0 = D31:24
+	signal bus_out				: std_logic_vector(31 downto 0);
+	signal lane_in				: std_logic_vector(31 downto 0);	-- bus_in with this beat's first lane at the top
+	signal first_lane			: integer range 0 to 3;
+	signal port_room			: integer range 1 to 4;			-- bytes to the port's boundary
+	signal lane_raw				: std_logic_vector(31 downto 0);
+	-- The fetch unit (SE30_PLAN.md 1.15 item 8, step 2c): in the 32-bit shape an
+	-- instruction fetch is the aligned long at PC, one bus beat on a 32-bit
+	-- port, two on 16, four on 8 (UM Table 7-6, instruction row). The core
+	-- still asks for one word at a time and sees one acknowledge per word:
+	-- from the holding register when the long is already there (no bus
+	-- cycle: busstate "01"), else on the last beat of the long's fetch.
+	signal clkena_core			: std_logic;					-- the core's acknowledge
+	signal busstate_raw			: std_logic_vector(1 downto 0);
+	signal fetch_hit			: std_logic;					-- the word is in the holding register
+	signal fetch_bus			: std_logic;					-- this beat fetches the aligned long
+	signal fetch_ok				: std_logic;					-- the core may take this acknowledge
+	signal fetch_done			: integer range 0 to 4;			-- bytes of the long already in fetch_buf
+	signal fetch_n				: integer range 0 to 4;			-- bytes this bus beat brings
+	signal fetch_room			: integer range 1 to 4;
+	signal fetch_first			: integer range 0 to 3;
+	signal fetch_a10			: std_logic_vector(1 downto 0);	-- the beat's A1A0: fetch_done
+	signal fetch_lane			: std_logic_vector(31 downto 0);
+	signal fetch_buf			: std_logic_vector(31 downto 0);
+	signal fetch_long			: std_logic_vector(31 downto 0);	-- the long as of this beat
+	signal fetch_word			: std_logic_vector(15 downto 0);	-- the word the core asked for
+	signal hold_valid			: std_logic;
+	signal hold_addr			: std_logic_vector(31 downto 2);
+	signal hold_data			: std_logic_vector(31 downto 0);
+	signal tc_prefetch_hit		: std_logic;
+	signal tc_enable_write		: std_logic;
+	signal jmp_an_fallthrough	: std_logic;
+	signal addr_xlat			: std_logic_vector(31 downto 0);
 	signal oddout				: std_logic;
 	signal set_oddout			: std_logic;
 	signal PCbase				: std_logic;
@@ -681,6 +905,7 @@ architecture logic of TG68KdotC_Kernel is
 		-- PMMU register signals (now declared as output ports)
 	signal pmmu_reg_rdat    : std_logic_vector(31 downto 0);
 	signal pmmu_src_data    : std_logic_vector(31 downto 0);
+	signal pmove_read_addr  : std_logic_vector(3 downto 0);
 	signal pmmu_dn_data     : std_logic_vector(31 downto 0);  -- Direct register file read for PMOVE CPU-register mode (Dn/An)
 	-- BUG #70 SIMPLIFICATION (per BUILD_238): Simple 2-signal mechanism
 	-- BUILD_238 showed complex queue (for DESTINATION) was broken, simple mechanism (for SOURCE) worked
@@ -689,6 +914,7 @@ architecture logic of TG68KdotC_Kernel is
 	signal pmove_dn_areg    : std_logic;                      -- '1' when PMOVE CPU-register operand is An, '0' when Dn
 	signal pmove_dn_mode    : std_logic;                      -- Flag: '1' when PMOVE uses CPU-register mode (Dn/An)
 	signal pmove_mmu_read_active : std_logic;                 -- Flag: '1' when PMOVE MMU->memory is active
+	signal pmmu_rd_carry : bit;                               -- set_exec(pmmu_rd) one clock ago (BUG #388's carry, registered)
 	-- F-Line instruction context latch (captures at decode time for stable values)
 	signal fline_opcode_latch  : std_logic_vector(15 downto 0) := (others => '0');
 	signal fline_opcode_pc     : std_logic_vector(31 downto 0) := (others => '0');
@@ -697,22 +923,134 @@ architecture logic of TG68KdotC_Kernel is
 	signal fline_is_pmmu       : std_logic := '0';
 	signal fline_is_fpu        : std_logic := '0';
 	signal fline_has_brief     : std_logic := '0';
+	-- The MC68882 coprocessor interface, the MPU's side (SE30_PLAN.md 8.9.4,
+	-- item 7d stage B; docs/cp030_mpu_protocol.md, 030 UM Section 10).  A
+	-- CpID 1 instruction's dialog runs in the cp_* micro-states: each CIR
+	-- access is one beat to CPU space $22000 + the register (FC = 7), its
+	-- address through memaddr_delta_rega, its write data through
+	-- data_write_tmp, as the kernel's own beats are scheduled.
+	signal cp_cir_next  : std_logic;                      -- decode: the beat scheduled now is a CIR access
+	signal cp_cir_off   : std_logic_vector(4 downto 0);   -- ... the register, A4-A0
+	signal cp_wdata     : std_logic_vector(31 downto 0);  -- ... a write's data
+	signal cp_cir       : std_logic := '0';               -- the beat in progress is a CIR access (FC = 7)
+	signal cp_prim      : std_logic_vector(15 downto 0) := (others => '0');  -- the response primitive read
+	signal cp_pcdone    : std_logic := '0';               -- its PC request has been served
+	signal trap_cp      : bit;                            -- decode: take the primitive's exception
+	signal cp_trap_pc   : std_logic := '0';               -- the exception's frame PC is the operation word's
+	signal cp_br_sel    : std_logic;                      -- decode: a cpBcc taken - the PC adder's operands
+	signal cp_br_disp   : std_logic_vector(31 downto 0);
+	-- B2, the operand transfers (5.7, 5.11, 5.14): the effective address is
+	-- computed here from the register file and the extension words the
+	-- dialog fetches (the kernel's PC is scanPC), then the operand moves a
+	-- part at a time - a long, or a tail of 2 or 1 - between memory at
+	-- cp_ea (an absolute address on the chain, as the CIRs') and the
+	-- operand CIR.
+	signal cp_mem_next  : std_logic;                      -- decode: the beat scheduled now is memory at cp_ea
+	signal cp_reg_be    : std_logic_vector(2 downto 0);   -- write these lanes of cp_reg_d to cp_reg_n at this edge
+	signal rd_size      : std_logic_vector(1 downto 0);   -- data_read's size as a register load ...
+	signal rd_ext       : std_logic_vector(31 downto 0);  -- ... and its value, sign-extended to a long
+	signal rf2_be       : std_logic_vector(2 downto 0);   -- the register file's second write port: lanes 31-16, 15-8, 7-0
+	signal rf2_n        : std_logic_vector(3 downto 0);
+	signal rf2_d        : std_logic_vector(31 downto 0);
+	signal cp_reg_n     : std_logic_vector(3 downto 0);
+	signal cp_reg_d     : std_logic_vector(31 downto 0);
+	signal cp_read_addr : std_logic_vector(3 downto 0);
+	signal cp_read_data : std_logic_vector(31 downto 0);
+	signal cp_ea        : std_logic_vector(31 downto 0) := (others => '0');  -- the operand's address, advancing
+	signal cp_len       : std_logic_vector(7 downto 0) := (others => '0');   -- bytes still to move (this register's, in FMOVEM)
+	signal cp_part      : std_logic_vector(2 downto 0);   -- the next part: 4, 2 or 1 bytes
+	signal cp_psize     : std_logic_vector(1 downto 0);   -- ... as a datatype
+	signal cp_psize0    : std_logic_vector(1 downto 0);   -- the primitive's length as a datatype (cp_len not yet loaded)
+	signal cp_data      : std_logic_vector(31 downto 0) := (others => '0');  -- the part in transit
+	signal cp_w         : std_logic_vector(15 downto 0) := (others => '0');  -- the last extension word
+	signal cp_wh        : std_logic_vector(15 downto 0) := (others => '0');  -- (xxx).L's first word
+	signal cp_pcbase    : std_logic_vector(31 downto 0) := (others => '0');  -- PC-relative: the extension word's address
+	signal cp_anew      : std_logic_vector(31 downto 0) := (others => '0');  -- (An)+: An after the transfer
+	signal cp_mm        : std_logic := '0';               -- a transfer multiple is running
+	signal cp_mmcnt     : std_logic_vector(3 downto 0) := (others => '0');   -- its registers still to move
+	signal cp_mmbase    : std_logic_vector(31 downto 0) := (others => '0');  -- -(An): the last register's start
+	signal cp_half      : std_logic := '0';               -- an immediate long: its first word is in
+	signal cp_an        : std_logic_vector(31 downto 0);  -- the EA's register An
+	signal cp_xn        : std_logic_vector(31 downto 0);  -- a brief extension's index, sized and scaled
+	signal cp_fbase     : std_logic_vector(31 downto 0);  -- a full extension's base: An, the PC, or none (BS)
+	signal cp_ea_ok     : std_logic;                      -- the EA is in the primitive's class
+	signal cp_pv        : std_logic;                      -- the primitive is a protocol violation here
+	-- B4, cpSAVE and cpRESTORE (030 UM 10.2.3): no primitives - cp_prim
+	-- holds the format word the save or restore CIR answers, cp_data the
+	-- memory copy a restore wrote; the frame moves a long at a time
+	-- through the B2 transfer loop, a save's from the highest long down.
+	signal cp_ss        : std_logic;                      -- the instruction is cpSAVE or cpRESTORE
+	signal cp_frcp      : std_logic;                      -- the transfer runs from the coprocessor to memory
+	signal cp_badlen    : std_logic;                      -- the counting format word's length is not a multiple of 4
+	signal trap_cpfmt   : bit;                            -- decode: a format error (vector 14)
+	-- B3, the conditionals' completion (UM 10.2.2)
+	signal cp_scc       : std_logic;                      -- the instruction is cpScc
+	signal trap_cptrap  : bit;                            -- decode: cpTRAPcc's trap (vector 7, frame $2)
+	signal cp_trap2     : std_logic := '0';               -- that frame's PC is cp_npc
+	signal cp_npc       : std_logic_vector(31 downto 0) := (others => '0');  -- the next instruction's address
+	-- B3, frame $9 (UM Fig. 10-43): take mid-instruction, the MPU's protocol
+	-- violations and interrupts inside a dialog stack SR, scanPC, the
+	-- format word, the instruction's address, an internal register (ours:
+	-- the word after the operation word), the operation word and tempEA;
+	-- RTE loads them back and reads the response CIR again (8.1.13).
+	signal trap_cp9     : bit;                            -- decode: this exception's frame is $9
+	signal trap_cppv    : bit;                            -- decode: an MPU-detected protocol violation (vector 13)
+	signal cp_f9        : std_logic := '0';               -- frame $9 is being stacked
+	signal cp_scanpc    : std_logic_vector(31 downto 0) := (others => '0');  -- scanPC when the primitive came
+	signal cp_tea       : std_logic_vector(31 downto 0) := (others => '0');  -- tempEA: the last EA evaluated
+	signal cp_tea_ld    : std_logic := '0';               -- cp_ea was computed at the last step
+	signal cp_irq_take  : std_logic;                      -- an interrupt is taken at this point of the dialog
+	-- B5: the initiating access (UM 10.5.2.8) - a bus error on it means no
+	-- coprocessor: the F-line, not bus error exception processing
+	signal cp_init      : std_logic := '0';               -- the initiating CIR access is on the bus
+	signal cp_nocp      : std_logic;                      -- ... and has ended in a bus error
+	signal berr_k       : std_logic;                      -- berr, but for the initiating access's
+	signal pmmu_dfault_k : std_logic;                     -- a data beat released by its PMMU fault (KNOWN ISSUES 20)
+	signal cp_cof       : std_logic := '0';               -- B5: this coprocessor instruction branched (T0 trace)
+	-- B5c: a bus error after the initiating access (UM 10.5.2.8).  Each beat
+	-- a dialog state schedules is kept (cp_bk_*): the state it goes to, its
+	-- kind and size, the CIR or cp_ea, the write data, a fetch's address.
+	-- A fault on it stops the dialog there (cp_bf, the beat's register
+	-- updates suppressed) and dispatches a long $B frame whose internal
+	-- words hold the dialog; RTE of that frame loads them back and issues
+	-- the beat again (cp_rsm, cp_rsm2).
+	signal cp_bf_now    : std_logic;                      -- the beat ending now has faulted, in a dialog
+	signal cp_pmmu_f    : std_logic;                      -- ... by a new PMMU fault (make_berr's condition)
+	signal cp_bfr       : std_logic := '0';               -- the frame being stacked is a dialog's
+	signal cp_bk_st     : std_logic_vector(4 downto 0) := (others => '0');   -- the beat's state (cp_st_enc)
+	signal cp_bk_ss     : std_logic_vector(1 downto 0) := (others => '0');   -- ... its setstate
+	signal cp_bk_dt     : std_logic_vector(1 downto 0) := (others => '0');   -- ... its datatype
+	signal cp_bk_cir    : std_logic := '0';               -- ... a CIR access
+	signal cp_bk_mem    : std_logic := '0';               -- ... an operand's memory part at cp_ea
+	signal cp_bk_off    : std_logic_vector(4 downto 0) := (others => '0');
+	signal cp_bk_wd     : std_logic_vector(31 downto 0) := (others => '0');
+	signal cp_bk_pc     : std_logic_vector(31 downto 0) := (others => '0');  -- ... TG68_PC when it was scheduled
+	signal cp_rb        : std_logic_vector(31 downto 0) := (others => '0');  -- RTE: the marker long ($38)
+	signal cp_rb_prim   : std_logic_vector(31 downto 0) := (others => '0');  -- ... $30
+	signal cp_rb_wd, cp_rb_ea, cp_rb_data, cp_rb_anew, cp_rb_mmb, cp_rb_iw, cp_rb_opc, cp_rb_w,
+	       cp_rb_pcb, cp_rb_tea, cp_rb_spc : std_logic_vector(31 downto 0) := (others => '0');
+	signal cp_twait     : std_logic;                      -- B5: a traced cpGEN reads on after CA = 0 until PF = 1
+	signal cp_rte_pc    : std_logic_vector(31 downto 0) := (others => '0');  -- RTE of $9: the instruction's address
+	signal cp_rte_iw    : std_logic_vector(31 downto 0) := (others => '0');  -- ... the internal register, operation word
 	signal pmmu_ea_mode_latched  : std_logic_vector(5 downto 0);  -- BUG #302: Latch EA mode+reg bits
 	-- Helper signals: use latched values when F-line context valid
 	signal pmmu_brief          : std_logic_vector(15 downto 0);
 	signal pmmu_opcode         : std_logic_vector(15 downto 0);
+	signal m851                : std_logic;  -- CPU020 with the 68851 fitted (PMMU851)
 	signal pmmu_reg_part_d  : std_logic;
 	signal pmmu_reg_part_int : std_logic;
 	signal pmmu_reg_we_d    : std_logic;
 	signal pmmu_reg_re_d    : std_logic;
 	signal pmmu_reg_sel_d   : std_logic_vector(4 downto 0);
 	signal pmmu_reg_sel_int : std_logic_vector(4 downto 0);  -- BUG #119: Internal signal for VHDL-93 compatibility
+	signal pmmu_reg_rsel    : std_logic_vector(4 downto 0);  -- reg_rdat's selector, ungated (timing)
 	signal pmmu_reg_sel_valid : boolean;  -- Valid selector gating for PMMU register access
 	-- BUG #53 FIX: 1-stage pipeline - these 2-stage signals no longer needed
 	-- signal pmmu_reg_sel_pending : std_logic;  -- REMOVED: Old 2-stage pipeline
 	-- signal pmmu_reg_sel_latch : std_logic_vector(15 downto 0);  -- REMOVED: Old 2-stage pipeline
 	signal pmmu_reg_wdat_d  : std_logic_vector(31 downto 0);
 	signal pmmu_reg_fd_d    : std_logic;
+	signal pmmu_reg_fd_c    : std_logic;  -- the PMMU's FD: this PMOVE's own (KNOWN ISSUES 22)
 
 	-- DIAGNOSTIC: Track brief and pmmu_reg_sel_d timing
 	signal dbg_brief_capture : std_logic_vector(15 downto 0);
@@ -737,6 +1075,7 @@ architecture logic of TG68KdotC_Kernel is
 	signal pmmu_ch_inhibit  : std_logic;
 	signal pmmu_wr_protect  : std_logic;
 	signal pmmu_fault       : std_logic;
+	signal wronly_rd        : std_logic;   -- wronly_rd_out's term, read inside
 	signal pmmu_fault_stat  : std_logic_vector(31 downto 0);
 	signal pmmu_fault_addr_out : std_logic_vector(31 downto 0);  -- BUG #415: Faulting logical address from PMMU
 	signal pmmu_fault_fc_out   : std_logic_vector(2 downto 0);   -- BUG #414: FC at fault time from PMMU
@@ -744,23 +1083,7 @@ architecture logic of TG68KdotC_Kernel is
 	signal pmmu_fault_is_insn_out : std_logic;                    -- BUG #414: Instruction fetch flag from PMMU
 	signal pmmu_pending_flags : std_logic_vector(15 downto 0);
 	signal pmmu_tc_en       : std_logic;
-
-	-- MC68030 instruction-prefetch grace across MMU enable.
-	-- Real HW: when "pmove TC" enables the MMU, instruction words already in the
-	-- prefetch queue / logical instruction cache (fetched while the MMU was off)
-	-- execute WITHOUT being re-translated. The canonical "pmove TC; jmp <alias>"
-	-- relies on this: the jmp itself is prefetched, executes, and only its target
-	-- is translated. TG68K is uncached and refetches the next opcode after the
-	-- pmove, so it would re-translate the still-physical ROM PC and bus-error when
-	-- the ROM execution region is intentionally unmapped (LC II boot bug #3).
-	-- Model the prefetch: while the CPU keeps fetching from the page it was
-	-- executing in when the MMU came on, bypass translation (identity); the first
-	-- instruction fetch that leaves that page (the jmp target) re-arms translation.
-	signal pmmu_tc_en_d       : std_logic := '0';
-	signal mmu_fetch_grace    : std_logic := '0';
-	signal mmu_grace_page     : std_logic_vector(11 downto 0) := (others => '0');
-	signal mmu_grace_suppress : std_logic;
-
+	
 	-- PMMU instruction control signals
 	signal pmmu_ptest_req   : std_logic;
 	signal pmmu_pflush_req  : std_logic;
@@ -795,6 +1118,7 @@ architecture logic of TG68KdotC_Kernel is
 
 	signal micro_state		: micro_states;
 	signal next_micro_state	: micro_states;
+	signal next_micro_state_c	: micro_states;     -- the next state before a dialog's bus fault (7d B5c)
 
 
 --   -- Function to map brief(11:8) to PMMU register select
@@ -813,8 +1137,66 @@ architecture logic of TG68KdotC_Kernel is
 --     return s;
 --   end function;
 
+	-- B5c: the coprocessor dialog's states a beat can be in flight in and be
+	-- resumed from after a bus error, as a 5-bit code for the frame (0: not
+	-- one of them)
+	FUNCTION cp_st_enc(s : micro_states) RETURN std_logic_vector IS
+	BEGIN
+		CASE s IS
+			WHEN cp_rsp   => RETURN "00001";
+			WHEN cp_rspw  => RETURN "00010";
+			WHEN cp_pcw   => RETURN "00011";
+			WHEN cp_tsr   => RETURN "00100";
+			WHEN cp_extw  => RETURN "00101";
+			WHEN cp_extw2 => RETURN "00110";
+			WHEN cp_dlw   => RETURN "00111";
+			WHEN cp_imw   => RETURN "01000";
+			WHEN cp_tsk   => RETURN "01001";
+			WHEN cp_mrdw  => RETURN "01010";
+			WHEN cp_oww   => RETURN "01011";
+			WHEN cp_ordw  => RETURN "01100";
+			WHEN cp_mww   => RETURN "01101";
+			WHEN cp_rdreg => RETURN "01110";
+			WHEN cp_rselw => RETURN "01111";
+			WHEN cp_fmtw  => RETURN "10000";
+			WHEN cp_sfw   => RETURN "10001";
+			WHEN cp_rfr   => RETURN "10010";
+			WHEN cp_fbd   => RETURN "10011";
+			WHEN cp_fmi   => RETURN "10100";
+			WHEN cp_fod   => RETURN "10101";
+			WHEN OTHERS   => RETURN "00000";
+		END CASE;
+	END FUNCTION;
+	FUNCTION cp_st_dec(v : std_logic_vector(4 downto 0)) RETURN micro_states IS
+	BEGIN
+		CASE v IS
+			WHEN "00001" => RETURN cp_rsp;
+			WHEN "00010" => RETURN cp_rspw;
+			WHEN "00011" => RETURN cp_pcw;
+			WHEN "00100" => RETURN cp_tsr;
+			WHEN "00101" => RETURN cp_extw;
+			WHEN "00110" => RETURN cp_extw2;
+			WHEN "00111" => RETURN cp_dlw;
+			WHEN "01000" => RETURN cp_imw;
+			WHEN "01001" => RETURN cp_tsk;
+			WHEN "01010" => RETURN cp_mrdw;
+			WHEN "01011" => RETURN cp_oww;
+			WHEN "01100" => RETURN cp_ordw;
+			WHEN "01101" => RETURN cp_mww;
+			WHEN "01110" => RETURN cp_rdreg;
+			WHEN "01111" => RETURN cp_rselw;
+			WHEN "10000" => RETURN cp_fmtw;
+			WHEN "10001" => RETURN cp_sfw;
+			WHEN "10010" => RETURN cp_rfr;
+			WHEN "10011" => RETURN cp_fbd;
+			WHEN "10100" => RETURN cp_fmi;
+			WHEN "10101" => RETURN cp_fod;
+			WHEN OTHERS  => RETURN cp_done;
+		END CASE;
+	END FUNCTION;
 
-BEGIN  
+
+BEGIN
 
   -- The RESET instruction asserts the external reset output only. In this
   -- integration, routing it into the PMMU reset path can strand the board
@@ -822,6 +1204,7 @@ BEGIN
   pmmu_cpu_reset <= '0';
 
   -- PMMU (68030) instance (identity translation for now)
+  g_pmmu: IF PMMU /= 0 GENERATE
   PMMU_030: entity work.TG68K_PMMU_030
     port map(
       clk           => clk,
@@ -839,8 +1222,9 @@ BEGIN
       -- pmmu_src_data is combinational and has correct value when reg_we asserts.
       reg_wdat      => pmmu_src_data,
       reg_rdat      => pmmu_reg_rdat,
+      reg_rsel      => pmmu_reg_rsel,
       reg_part      => pmmu_reg_part_int,
-      reg_fd        => pmmu_reg_fd_d,
+      reg_fd        => pmmu_reg_fd_c,
 
       ptest_req     => pmmu_ptest_req,
       pflush_req    => pmmu_pflush_req,
@@ -902,6 +1286,57 @@ BEGIN
       debug_illegal_reg_sel => open,  -- BUG #446: sticky latch, SignalTap-only
       cpu_reset            => pmmu_cpu_reset
     );
+  END GENERATE;
+
+  -- PMMU = 0: no PMMU.  Its outputs are what the PMMU drives with TC, TT0
+  -- and TT1 disabled, as they stay on a 68020 (CPU020: every CpID 0 opcode
+  -- is F-line, so nothing can enable them): the address passes through,
+  -- CPU space is cache-inhibited, and there are no faults, walks or busy
+  -- cycles.  Synthesis then drops the kernel's translation paths too.
+  g_nopmmu: IF PMMU = 0 GENERATE
+    ASSERT CPU020 = 1 REPORT "TG68KdotC_Kernel: PMMU = 0 needs CPU020 = 1" SEVERITY failure;
+    pmmu_addr_phys_int  <= pmmu_addr_log_int;
+    pmmu_ch_inhibit     <= '1' WHEN pmmu_fc = "111" ELSE '0';
+    pmmu_wr_protect     <= '0';
+    pmmu_reg_rdat       <= (OTHERS => '0');
+    pmmu_fault          <= '0';
+    pmmu_fault_stat     <= (OTHERS => '0');
+    pmmu_fault_addr_out <= (OTHERS => '0');
+    pmmu_fault_fc_out   <= (OTHERS => '0');
+    pmmu_fault_rw_out   <= '0';
+    pmmu_fault_is_insn_out <= '0';
+    pmmu_tc_en          <= '0';
+    pmmu_mem_req        <= '0';
+    pmmu_mem_we         <= '0';
+    pmmu_mem_addr       <= (OTHERS => '0');
+    pmmu_mem_wdat       <= (OTHERS => '0');
+    pmmu_busy           <= '0';
+    pmmu_config_err     <= '0';
+    pmmu_desc_addr      <= (OTHERS => '0');
+    pmmu_debug_mmusr    <= (OTHERS => '0');
+    debug_pmmu_tc       <= (OTHERS => '0');
+    debug_pmmu_tt0      <= (OTHERS => '0');
+    debug_pmmu_tt1      <= (OTHERS => '0');
+    debug_pmmu_crp_hi   <= (OTHERS => '0');
+    debug_pmmu_crp_lo   <= (OTHERS => '0');
+    debug_pmmu_srp_hi   <= (OTHERS => '0');
+    debug_pmmu_srp_lo   <= (OTHERS => '0');
+    debug_pmmu_wstate   <= (OTHERS => '0');
+    debug_pmmu_atc_buserr <= (OTHERS => '0');
+    debug_pmmu_atc_valid  <= (OTHERS => '0');
+    pmmu_pending_flags  <= (OTHERS => '0');
+    debug_pmmu_fault_status <= (OTHERS => '0');
+    debug_pmmu_saved_addr   <= (OTHERS => '0');
+    debug_pmmu_walk_desc_addr <= (OTHERS => '0');
+    debug_pmmu_walk_desc_data <= (OTHERS => '0');
+    debug_pmmu_ptr1_desc_addr <= (OTHERS => '0');
+    debug_pmmu_ptr1_desc_data <= (OTHERS => '0');
+    debug_pmmu_ptr2_desc_addr <= (OTHERS => '0');
+    debug_pmmu_ptr2_desc_data <= (OTHERS => '0');
+    debug_pmmu_ptr3_desc_addr <= (OTHERS => '0');
+    debug_pmmu_ptr3_desc_data <= (OTHERS => '0');
+    debug_pmmu_saved_fc <= (OTHERS => '0');
+  END GENERATE;
 
   debug_pmmu_pending_flags <= pmmu_pending_flags;
 
@@ -915,6 +1350,7 @@ BEGIN
   -- F-Line Context: Helper signals select latched values when context valid
   pmmu_brief  <= fline_brief_latch when fline_context_valid = '1' else brief;
   pmmu_opcode <= fline_opcode_latch when fline_context_valid = '1' else opcode;
+  m851 <= PMMU851 when CPU020 = 1 and PMMU /= 0 else '0';
 
   -- PMMU register interface connected (enabled for 68020-30)
   pmmu_reg_we   <= pmmu_reg_we_d when CPU(1) = '1' else '0';
@@ -939,8 +1375,8 @@ BEGIN
                            exec(pmmu_wr)='1' OR set_exec(pmmu_wr)='1' OR set_exec(pmmu_rd)='1' OR
                            micro_state=pmove_mmu_to_mem_hi OR micro_state=pmove_mmu_to_mem_lo OR
                            micro_state=pmove_mem_to_mmu_hi OR micro_state=pmove_mem_to_mmu_lo OR
-                           next_micro_state=pmove_mmu_to_mem_hi OR next_micro_state=pmove_mmu_to_mem_lo OR
-                           next_micro_state=pmove_mem_to_mmu_hi OR next_micro_state=pmove_mem_to_mmu_lo) else
+                           next_micro_state_c=pmove_mmu_to_mem_hi OR next_micro_state_c=pmove_mmu_to_mem_lo OR
+                           next_micro_state_c=pmove_mem_to_mmu_hi OR next_micro_state_c=pmove_mem_to_mmu_lo) else
                       pmmu_reg_sel_d when CPU(1) = '1' else
                       (others => '0');
 
@@ -956,6 +1392,9 @@ BEGIN
                                    pmmu_reg_sel_int = "10010" OR pmmu_reg_sel_int = "10011" OR pmmu_reg_sel_int = "11000")
                         else false;
   pmmu_reg_sel  <= pmmu_reg_sel_int;  -- Drive output port from internal signal
+  -- The read selector: every reg_rdat consumer (regin on set/exec(pmmu_rd), OP2out and
+  -- data_write_tmp in or entering pmove_mmu_to_mem_hi/lo) lies inside pmmu_reg_sel_int's gate
+  pmmu_reg_rsel <= pmmu_brief(14 downto 10) when CPU(1) = '1' else (others => '0');
   -- BUG #119 FIX (continued): Use combinational pmmu_src_data to match what PMMU actually receives
   pmmu_reg_wdat <= pmmu_src_data when CPU(1) = '1'  else (others => '0');
   pmmu_reg_part <= pmmu_reg_part_int when CPU(1) = '1'  else '0';
@@ -971,10 +1410,20 @@ BEGIN
   -- corrupts the following translated fetches after PFLUSHA/PMOVE TC enable sequences.
   pmmu_ptest_req  <= '1' when set(pmmu_ptest) = '1' else '0';
   pmmu_pflush_req <= '1' when set(pmmu_pflush) = '1' else '0';
+  -- PMOVEFD (UM 9.8): FD is bit 8 of a PMOVE write's extension word (formats
+  -- 000 TTx and 010 SRP/CRP/TC, R/W bit 9 = 0), decoded from the executing
+  -- instruction's latched brief.  The registered pmmu_reg_fd_d lagged a clock
+  -- or more behind the instruction: a PMOVE read (FD forced 1) just before
+  -- A/UX's PMOVE (A2),CRP left it 1 at the CRP's high-word write, so the root
+  -- loaded without the ATC flush and the old process's entries translated the
+  -- new one's stack (KNOWN ISSUES 22, compile 75's trace).  A read never flushes.
+  pmmu_reg_fd_c <= '1' when pmmu_brief(9) = '1' or
+                            ((pmmu_brief(15 downto 13) = "000" or pmmu_brief(15 downto 13) = "010") and pmmu_brief(8) = '1')
+                   else '0';
   pmmu_pload_req  <= '1' when set(pmmu_pload) = '1' else '0';
 
   -- BUG #19 FIX: Make pmmu_reg_we_d and pmmu_reg_re_d combinational (not sequential)
-  -- Sequential signals with clkena gating caused missed writes when clkena_in wasn't '1' every cycle
+  -- Sequential signals with clkena gating caused missed writes when clkena_core wasn't '1' every cycle
   -- Now these signals follow exec() directly, like pmmu_ptest_req/pflush_req/pload_req
   -- BUG #29 FIX: Critical timing issue - write enable vs data latch mismatch!
   -- Originally used exec() only to avoid register addressing timing races.
@@ -1028,7 +1477,7 @@ BEGIN
   -- PMOVE simplification: Route pmmu_reg_rdat through OP2out for MMU->memory writes
   -- Active during pmove_mmu_to_mem_hi/lo states (same conditions as old data_write_tmp special case)
   pmove_mmu_read_active <= '1' when (micro_state=pmove_mmu_to_mem_hi OR micro_state=pmove_mmu_to_mem_lo
-                                     OR next_micro_state=pmove_mmu_to_mem_hi OR next_micro_state=pmove_mmu_to_mem_lo)
+                                     OR next_micro_state_c=pmove_mmu_to_mem_hi OR next_micro_state_c=pmove_mmu_to_mem_lo)
                            else '0';
 
   -- For PTEST/PFLUSH/PLOAD: use FC from brief word per MC68030 spec
@@ -1106,6 +1555,23 @@ BEGIN
 
   -- Cache inhibit from PMMU
   pmmu_cache_inhibit <= pmmu_ch_inhibit;
+  rmc_out <= pmmu_rmw;
+  -- SE30_PLAN.md 1.17.2: CLR, Scc and MOVE from SR/CCR reach memory through
+  -- the read-modify-write path (write_back), so they read their destination
+  -- first - the 68000's behaviour.  The MC68030's tables list no read for
+  -- any of them (CLR Mem 4(0/1/1), Scc Mem 5(0/1/1), MOVE SR/CCR,Mem
+  -- 5(0/1/1)).  This marks that read (the data read state, the write back
+  -- armed, the opcode one of the four) so the wrapper answers it without a
+  -- bus cycle; the ALU's result (0, the condition, SR or CCR) never uses it.
+  -- PACK/UNPK -(Ax),-(Ay) read their destination the same way (micro-state
+  -- pack2's read); the 68030 runs one read and one write, 11(1/0/1).
+  wronly_rd_out <= wronly_rd;
+  wronly_rd <= '1' when state = "10" and exec_write_back = '1' and berr_exception_active = '0' and
+                          (opcode(15 downto 8) = X"42" or                                   -- CLR, MOVE from CCR
+                           opcode(15 downto 6) = "0100000011" or                            -- MOVE from SR
+                           (opcode(15 downto 12) = "0101" and opcode(7 downto 6) = "11") or -- Scc
+                           (opcode(15 downto 12) = "1000" and micro_state = pack3))         -- PACK/UNPK -(Ax),-(Ay): 11(1/0/1), the destination unread (KNOWN ISSUES 51)
+                   else '0';
   
   -- CACR (Cache Control Register) bit definitions for MC68030:
   -- Bit 0 (IE): Instruction Cache Enable (sticky)
@@ -1134,47 +1600,75 @@ BEGIN
   -- PMOVE CPU-register source selects the live register file using the latched selector.
   -- During pmove_decode, use pmmu_opcode DIRECTLY because pmove_dn_regnum/areg are registered
   -- and only update at the end of the cycle.
-  pmmu_dn_data <= regfile(conv_integer('0' & pmmu_opcode(2 downto 0))) when (micro_state = pmove_decode AND pmmu_opcode(5 downto 3) = "000") else
-                  regfile(conv_integer('1' & pmmu_opcode(2 downto 0))) when (micro_state = pmove_decode AND pmmu_opcode(5 downto 3) = "001") else
-                  regfile(conv_integer(pmove_dn_areg & pmove_dn_regnum));
+  pmove_read_addr <= pmmu_opcode(3 downto 0) when micro_state = pmove_decode AND pmmu_opcode(5 downto 4) = "00" else
+                     pmove_dn_areg & pmove_dn_regnum;
+  pmmu_dn_data <= cp_read_data;   -- the shared read port (cp_read_addr)
 
   -- Source data for PMMU register writes: from Dn normally, or from memory read in pmove_mem_to_mmu_hi
   -- PMOVE <ea>,<MMU reg>: use data_read (combinational) so the freshly returned bus data is written immediately
   -- pmove_decode_wait already ensured the bus cycle finished; data_read carries the just-fetched operand without waiting for the ea_data register update
   pmmu_src_data   <= data_read when (micro_state = pmove_mem_to_mmu_hi or micro_state = pmove_mem_to_mmu_lo) else
+                     pmove_disp_latched when micro_state = pmmu_ld_nn else   -- the 68851's PMOVE #imm,TC
                      pmmu_dn_data;
 
-  -- Instruction-prefetch grace (see signal declarations): suppress translation
-  -- for instruction fetches that are still inside the page the CPU was executing
-  -- when the MMU was enabled. addr_out falls back to identity for these (below).
-  -- Two terms: (1) the very cycle the MMU enable goes live (mmu_fetch_grace is only
-  -- registered the next clkena, so without this the first prefetched fetch would
-  -- race ahead and translate); (2) the persistent grace window for the rest of the
-  -- prefetched page. Only instruction fetches (state="00") are graced.
-  mmu_grace_suppress <= '1' when (state = "00" and
-      ( (pmmu_tc_en = '1' and pmmu_tc_en_d = '0')
-        or (mmu_fetch_grace = '1'
-            and pmmu_addr_log_int(31 downto 20) = mmu_grace_page) ))
-                            else '0';
+  tc_enable_write <= '1' when pmmu_reg_we_d = '1' and pmmu_reg_sel_int = "10000" and
+                              pmmu_tc_en = '0' and pmmu_src_data(31) = '1' else '0';
+  -- JMP (An) has no extension word. The decode cycle redirects the stream,
+  -- so its sequential fetch must neither start a table walk nor reach the bus.
+  -- Use registered decode state to keep the bus gates independent of its ack.
+  jmp_an_fallthrough <= '1' when pmmu_tc_en = '1' and state = "00" and
+                                 micro_state = idle and decodeOPC = '1' and
+                                 opcode(15 downto 3) = "0100111011010" else '0';
 
   -- Drive PMMU request metadata
   -- Suppress pmmu_req for odd instruction fetches, because vector 3 must win
-  -- before the MMU or external bus sees the cycle. Also suppress during the
-  -- instruction-prefetch grace window so the post-pmove(TC) opcode fetch is not
-  -- re-translated (LC II boot bug #3).
-  -- $00DD4000-$00DD5FFF is the MiSTer shared-memory trapdoor used by upstream
-  -- (Amiga) extra/MiSTerFileSystem.c; board-private I/O that must stay reachable
-  -- even when guest page tables don't map it. Harmless no-op on the Mac (which
-  -- never accesses that range) — kept ANDed in for byte-parity with upstream.
+  -- before the MMU or external bus sees the cycle.
+  -- (Upstream's Amiga trapdoor - no translation at $00DD4000-$00DD5FFF, for
+  -- extra/MiSTerFileSystem.c - is removed: on the SE/30 that is RAM, and with
+  -- the MMU on its accesses took the last translation's physical address.)
+  -- BUG #458 FIX: a squashed parasitic state="00" prefetch must not reach the
+  -- PMMU either - busstate="01" only silences the external bus, while the
+  -- internal walker would still re-walk the dead page and re-assert
+  -- pmmu_fault inside the bus-error window (double-fault HALT). Frame pushes
+  -- are state="11" and the trap3 handler-PC pop is state="10", so gating only
+  -- state="00" cycles cannot starve the stacking sequence.
   pmmu_req      <= '1' when (state /= "01" and pmmu_tc_en = '1'
+                             and restart_squash = '0'
+                             and not (state = "00" and tc_prefetch_hit = '1')
+                             and jmp_an_fallthrough = '0'
+                             and not (state = "00" and soft_pc_dead = '1')
                              and not (state = "00" and TG68_PC(0) = '1')
-                             and mmu_grace_suppress = '0'
-                             and not (pmmu_addr_log_int(31 downto 16) = x"00DD" and
-                                      pmmu_addr_log_int(15 downto 13) = "010")) else '0';
+                             and not (state = "00" and berr_stack_fetch_squash = '1')
+                             and wronly_rd = '0') else '0';   -- the answered read a 68030 does not run: untranslated, it cannot fault (KNOWN ISSUES 52)
   pmmu_is_insn  <= '1' when state = "00" else '0';
   pmmu_rw       <= '0' when state = "11" else '1';
-  pmmu_rmw      <= exec_tas OR exec_cas;
-  pmmu_fc       <= rte_fmt_a_ssw(2 downto 0) when micro_state = rte_mmu_replay else fc_internal;
+  -- exec_tas/exec_cas are decode/execute pulses, while CAS performs its bus
+  -- access in later microstates. Keep locked-cycle identity for the whole
+  -- operand sequence, but never leak it into exception-frame accesses.
+  locked_rmw_active <= '1' when berr_exception_active = '0' and
+                                (exec_tas = '1' or set_exec_tas = '1' or
+                                 exec_cas = '1' or set_exec_cas = '1' or
+                                 micro_state = cas1 or micro_state = cas2 or
+                                 micro_state = cas21 or micro_state = cas22 or
+                                 micro_state = cas23 or micro_state = cas24 or
+                                 micro_state = cas25 or micro_state = cas26 or
+                                 micro_state = cas27 or micro_state = cas28)
+                       else '0';
+  -- RM qualifies only the locked data read/write cycles, never opcode or
+  -- extension-word fetches that happen while a CAS/TAS instruction is active.
+  pmmu_rmw      <= '1' when locked_rmw_active = '1' and state(1) = '1' else '0';
+  -- MOVES FIX: the Format $A replay write must use the fault's stacked SSW.FC
+  -- (e.g. DFC/user for a MOVES.B copyout), NOT the ambient supervisor fc_internal.
+  -- Keep stacked FC off the final rte5 frame-pop beat. The registered bus state
+  -- is still a supervisor read while rte5/rot_cnt=1 schedules the replay write;
+  -- selecting the replay FC in that cycle translates the supervisor stack via
+  -- CRP. Hardware captured the resulting endless RTE fault loop at the final
+  -- stack longword. Once micro_state advances to rte_mmu_replay, state is the
+  -- registered write cycle and the stacked FC is safe to apply.
+  pmmu_fc       <= rte_fmt_a_ssw(2 downto 0)
+                     when micro_state = rte_mmu_replay
+                     else "111" when cp_cir = '1'      -- CPU space is untranslated (7d)
+                     else fc_internal;
 
   -- FC from Dn for PTEST/PLOAD/PFLUSH: Read Dn register specified by brief(2:0), extract FC from bits [2:0]
   -- MC68030 spec: When brief(4:3) = "01", FC comes from Dn(2:0) where n = brief(2:0)
@@ -1191,31 +1685,6 @@ BEGIN
   pmmu_mem_rdat    <= pmmu_walker_data;
   pmmu_mem_berr    <= pmmu_walker_berr;  -- MC68030: Bus error from external memory
 
-  -- Instruction-prefetch grace state machine (LC II boot bug #3). Arm on the
-  -- rising edge of the MMU enable, capturing the page the CPU is executing in
-  -- (its prefetched/cached instruction stream); disarm on the first instruction
-  -- fetch that leaves that page (the jmp/branch target), which is translated
-  -- normally. Data accesses are never graced (only state="00" fetches).
-  process(clk)
-  begin
-    if rising_edge(clk) then
-      if nReset = '0' then
-        pmmu_tc_en_d   <= '0';
-        mmu_fetch_grace <= '0';
-        mmu_grace_page  <= (others => '0');
-      elsif clkena_in = '1' then
-        pmmu_tc_en_d <= pmmu_tc_en;
-        if pmmu_tc_en = '1' and pmmu_tc_en_d = '0' then
-          mmu_fetch_grace <= '1';
-          mmu_grace_page  <= TG68_PC(31 downto 20);
-        elsif mmu_fetch_grace = '1' and state = "00"
-              and pmmu_addr_log_int(31 downto 20) /= mmu_grace_page then
-          mmu_fetch_grace <= '0';
-        end if;
-      end if;
-    end if;
-  end process;
-
 	-- BUG #418 FIX: CCR restore disabled. MC68030 UM 6.4.2 says format error
 	-- exception frame must contain the SR loaded from the RTE stack frame,
 	-- including the CCR low byte. Former BUG #397 incorrectly restored the
@@ -1227,8 +1696,40 @@ BEGIN
 	-- MC68030 UM 8.2.2: The status register value in the format error exception
 	-- stack frame is the value in the status register before the RTE instruction
 	-- was executed.
-  restore_ccr_sig <= '1' WHEN trap_format_error='1' OR rte_mmu_fix_ccr_update='1' ELSE '0';
-  restore_ccr_value_mux <= rte_mmu_fix_ccr_value WHEN rte_mmu_fix_ccr_update='1' ELSE rte_saved_ccr;
+  -- KNOWN ISSUES 46: a data read ended by an external bus error never
+  -- delivers its operand - the frame's SR is the CCR before the instruction
+  -- (UM 8.2.2), not flags from the bus data.  The shadow is taken on the
+  -- dispatch edge and put back on every edge of the frame's stacking (the
+  -- instruction's own flag write lands after the dispatch and outranks it).
+  -- KNOWN ISSUES 59: EXTERNAL bus errors only.  berr_external_rw/fc are
+  -- latched at an external bus error's first fire and keep that value
+  -- through every later PMMU fault (make_mmu_berr marks only the walker's
+  -- bus errors, not a page fault), so once a data read had bus-errored (the
+  -- ROM's slot probing at boot) every page fault restored the CCR too - a
+  -- completed last write's flags were lost (A/UX's cc: MOVE.L A0,(xxx).L
+  -- then BEQ, the branch on the flags from before the MOVE).
+  berr_read_ccr_restore <= '1' WHEN setinterrupt = '1' AND make_berr = '1' AND make_mmu_berr = '0' AND
+                                    pmmu_fault = '0' AND berr_pmmu_fault_valid = '0' AND
+                                    berr_external_rw = '1' AND berr_external_fc(1 downto 0) = "01" ELSE '0';
+  PROCESS (clk) BEGIN
+    IF rising_edge(clk) THEN
+      IF Reset = '1' THEN
+        berr_ccr_pend <= '0';
+      ELSIF clkena_lw = '1' THEN
+        IF berr_read_ccr_restore = '1' AND berr_ccr_pend = '0' THEN
+          berr_ccr_pend <= '1'; berr_ccr_val <= flags_shadow_now;
+        ELSIF berr_ccr_pend = '1' AND trap_berr = '0' AND setinterrupt = '0' THEN
+          berr_ccr_pend <= '0';
+        END IF;
+      END IF;
+    END IF;
+  END PROCESS;
+  restore_ccr_sig <= '1' WHEN mmu_restart_restore_now='1' OR (berr_ccr_pend='1' AND trap_berr='1') OR trap_format_error='1' OR rte_mmu_fix_ccr_update='1' ELSE '0';
+  flags_shadow_now <= Flags WHEN flags_shadow_take = '1' ELSE flags_shadow;
+  restore_ccr_value_mux <= flags_shadow_now WHEN mmu_restart_restore_now='1' ELSE
+                           berr_ccr_val WHEN berr_ccr_pend='1' AND trap_berr='1' ELSE
+                           rte_mmu_fix_ccr_value WHEN rte_mmu_fix_ccr_update='1' ELSE
+                           rte_saved_ccr;
 
 ALU: TG68K_ALU   
 	generic map(
@@ -1273,6 +1774,7 @@ ALU: TG68K_ALU
 		bf_width => alu_width,
 		bf_ffo_offset => alu_bf_ffo_offset,
 		bf_loffset => alu_bf_loffset(4 downto 0),
+		beat_step => beat_step,
 
 		set_V_Flag => set_V_Flag,			--: buffer bit;
 		Flags => Flags,					 	--: buffer std_logic_vector(8 downto 0);
@@ -1302,10 +1804,16 @@ ALU: TG68K_ALU
 		-- BUG #318 FIX: Use latched moves_direction instead of brief(11).
 		-- For indexed/absolute EA modes, brief gets overwritten with the EA extension
 		-- word before moves1 executes, so brief(11) is no longer the MOVES direction bit.
-		process(fc_internal, moves_fc_override, moves_direction, SFC, DFC, micro_state, rte_fmt_a_ssw)
+		process(fc_internal, moves_fc_override, moves_direction, SFC, DFC, micro_state, rte_fmt_a_ssw, rot_cnt, rte_fmt_a_replay_needed, cp_cir)
 		begin
+			-- MOVES FIX: match the pmmu_fc gate above. The Format $A replay write is
+			-- rte5 still owns the final supervisor frame-pop read while it schedules
+			-- the replay. Apply stacked SSW.FC only after the registered replay state
+			-- becomes active, matching pmmu_fc above.
 			if micro_state = rte_mmu_replay then
 				FC <= rte_fmt_a_ssw(2 downto 0);
+			elsif cp_cir = '1' then
+				FC <= "111";                -- a coprocessor interface register: CPU space (7d)
 			elsif moves_fc_override = '1' then
 				-- MOVES instruction: override FC with SFC or DFC
 				-- moves_direction: 0=read (use SFC), 1=write (use DFC)
@@ -1332,7 +1840,7 @@ ALU: TG68K_ALU
 			moves_direction <= '0';
 			moves_reg <= "0000";
 		elsif rising_edge(clk) then
-			if clkena_in = '1' then
+			if clkena_core = '1' then
 				-- BUG #318 FIX: Latch MOVES extension word fields when first entering moves0.
 				-- At this point, brief still has the MOVES extension word ($xxxx).
 				-- For indexed/absolute EA modes, brief gets overwritten later with the
@@ -1432,6 +1940,20 @@ ALU: TG68K_ALU
 					moves_ea_use_base <= '0';  -- absolute, no base register
 				end if;
 				-- Set when moves1 schedules a bus access
+				-- The EA register info is latched from the CURRENT opcode at moves0 as
+				-- well as at moves1: latched only at moves1 it still held the PREVIOUS
+				-- MOVES's value through this one's moves0 / ld_nn / ld_dAn1 cycles, and a
+				-- (xxx).L or (d16,An) form after an (An)-form MOVES went out with the
+				-- register's VALUE as its address (the third round's supervisor random
+				-- sweep, every seed, 2026-10-21; sim/predec_fault CASESET=sabs cases 6-7).
+				if micro_state = moves0 and moves_d16_phase = '0' then
+					if opcode(5 downto 3) = "010" or opcode(5 downto 3) = "011" or opcode(5 downto 3) = "100" then
+						moves_ea_areg <= '1';
+					else
+						moves_ea_areg <= '0';
+					end if;
+					moves_ea_regnum <= opcode(2 downto 0);
+				end if;
 				if micro_state = moves1 then
 					moves_bus_pending <= '1';
 					-- Latch EA register info: (An) modes use address registers
@@ -1448,6 +1970,16 @@ ALU: TG68K_ALU
 				-- Holding it until idle contaminates rf_dest_addr/rf_source_addr for
 				-- the next instruction, which is exactly what breaks the post-MOVES
 				-- MOVEA/MOVE.L sequence in the mmu.library enable probe.
+				elsif moves_bus_pending = '1' and pmmu_fault = '1' then
+					-- MOVES FIX: MOVES bus access aborted by a PMMU fault. The normal
+					-- completion condition below never fires (clkena_lw is gated during
+					-- the fault and the bus beat never lands memmaskmux(3)='1'), and
+					-- micro_state advances to exception dispatch rather than idle - so
+					-- without this moves_bus_pending stays set through the whole
+					-- exception, leaking moves_fc_override (SFC/DFC) into the supervisor
+					-- frame pushes and handler. Clear it here; the Format $A replay uses
+					-- the frame SSW.FC instead.
+					moves_bus_pending <= '0';
 				elsif moves_bus_pending = '1' and clkena_lw = '1' and memmaskmux(3) = '1' and
 				      (state = "10" or state = "11") then
 					moves_bus_pending <= '0';
@@ -1472,11 +2004,15 @@ ALU: TG68K_ALU
 			if nReset = '0' then
 				moves_writeback_pending <= '0';
 			elsif rising_edge(clk) then
-				if clkena_in = '1' then
+				if clkena_core = '1' then
 					-- Set when moves1 schedules a memory->CPU MOVES (dr=0)
 					-- BUG #318 FIX: Use latched moves_direction instead of brief(11)
 					if micro_state = moves1 and moves_direction = '0' then
 						moves_writeback_pending <= '1';
+					elsif moves_writeback_pending = '1' and pmmu_fault = '1' then
+						-- MOVES read aborted by the PMMU before data returned.  Do not
+						-- let a stale pending writeback fire on a later supervisor read.
+						moves_writeback_pending <= '0';
 					-- BUG #323 FIX: Clear when direct register write fires (state="10"
 					-- with last word of transfer). memmaskmux(3)='1' matches clkena_lw='1'
 					-- which is when the register file process performs the direct write.
@@ -1494,7 +2030,7 @@ ALU: TG68K_ALU
 			if nReset = '0' then
 				moves_d16_phase <= '0';
 			elsif rising_edge(clk) then
-				if clkena_in = '1' then
+				if clkena_core = '1' then
 					if micro_state /= moves0 then
 						moves_d16_phase <= '0';
 					elsif opcode(5 downto 3) = "101" OR opcode(5 downto 3) = "110" then
@@ -1526,22 +2062,504 @@ ALU: TG68K_ALU
    regin_out <= regin;
 
 
-	nWr <= '0' WHEN state="11" AND pmmu_busy='0' ELSE '1';
+	-- KNOWN ISSUES 23 (the extension-word sweep, 2026-10-18): a fetch fault's
+	-- restart (soft) let the aborted instruction drain WITH its bus cycles, so
+	-- an EA built from the released extension words went out - reads, WRITES
+	-- and a JMP's fetch at {0, high word}, {0, opcode}, an immediate; a 68030
+	-- takes the fault before it computes the EA (UM 8.1.2).  Its data cycles
+	-- are squashed like a data fault's; its fetches still run (the deferred
+	-- dispatch needs the drain), but not one at a JMP/JSR target taken under it.
+	restart_squash <= '1' WHEN mmu_restart_pending = '1' AND
+	                           (mmu_restart_soft = '0' OR
+	                            (state(1) = '1' AND soft_dead = '1' AND berr_stack_fetch_squash = '0')) ELSE '0';
+	nWr <= '0' WHEN state="11" AND pmmu_busy='0' AND restart_squash='0' ELSE '1';
 	-- Suppress bus cycles only for odd instruction fetch address errors before AS* assertion.
-	busstate <= "01" WHEN (state="00" AND TG68_PC(0)='1') OR pmmu_busy='1' ELSE state;
+	-- MMU RESTART squash window: after a restartable data fault, no further bus
+	-- cycles from the aborted instruction may reach memory - the pipeline drains
+	-- to the instruction boundary and every side effect is rolled back there.
+	-- Bus-error stacking fetch squash: from dispatch until trap3's directPC
+	-- redirects TG68_PC, any state="00" instruction fetch is a PARASITIC
+	-- prefetch at the STALE (faulted) PC. On hardware (DDR wait states) it
+	-- re-presents the dead page between frame pushes: fault_reg clears on
+	-- each push's new translation, pmmu_fault_was_cleared latches during the
+	-- stall, the prefetch re-walk re-asserts pmmu_fault -> the double-fault
+	-- guard HALTs on the fault being stacked (NetBSD fork child, boundary
+	-- fetch fault: halt at first push, ATC churned to 22/22 fault entries,
+	-- pushes strobe-gated by the pmmu_fault pulses). Zero-wait sim never
+	-- opens the window, so this is gated on REGISTERED micro_state only
+	-- (see [[sta-loop-artifact]] - no exec-cone signals in bus gates).
+	-- BUG #458 FIX: the window opened one cycle TOO LATE. In the DISPATCH cycle
+	-- itself (setinterrupt registered -> interrupt='1', trap_berr/trap_mmu_berr
+	-- just latched, micro_state still the PRE-trap value with next_micro_state=
+	-- berr_fill) the default state="00" prefetch at the stale PC is already live.
+	-- With a deferred insn-space fault (MOVEM mask word: fault record cleared by
+	-- the instruction's own later store translations -> pmmu_fault_was_cleared
+	-- latched), that prefetch re-walks the SAME dead page, re-asserts pmmu_fault
+	-- inside the just-opened berr window and the double-fault guard HALTs
+	-- (tb_movem_mask_pagefault: fetch $0404 re-walks invalid page $0400-$07FF at
+	-- the idle->berr_fill edge). interrupt/trap_berr/trap_mmu_berr are all
+	-- REGISTERED, so the [[sta-loop-artifact]] rule (no exec-cone signals in bus
+	-- gates) is preserved.
+	berr_stack_fetch_squash <= '1' WHEN micro_state = berr_fill OR micro_state = berr1 OR
+	                                     micro_state = berr2 OR micro_state = berr3 OR
+	                                     micro_state = berr4 OR micro_state = berr5 OR
+	                                     micro_state = berr6 OR micro_state = berr7 OR
+	                                     micro_state = berr8 OR micro_state = trap3 OR
+	                                     (interrupt = '1' AND (trap_berr = '1' OR trap_mmu_berr = '1'))
+	                           ELSE '0';
+	busstate_raw <= "01" WHEN (state="00" AND TG68_PC(0)='1') OR pmmu_busy='1' OR restart_squash='1' OR
+	                          jmp_an_fallthrough='1' OR
+	                          (state="00" AND soft_pc_dead='1')
+	                      OR (state="00" AND berr_stack_fetch_squash='1') ELSE state;
+	busstate <= "01" WHEN fetch_hit='1' ELSE busstate_raw;	-- a held word needs no bus cycle
+	clkena_core <= clkena_in AND fetch_ok;
+
+	g_fetch16: IF DATA_WIDTH /= 32 GENERATE
+		tc_prefetch_hit <= '0';
+		fetch_hit <= '0'; fetch_bus <= '0'; fetch_ok <= '1';
+		fetch_word <= (OTHERS => '0'); fetch_a10 <= "00";
+	END GENERATE;
+	g_fetch32: IF DATA_WIDTH = 32 GENERATE
+		signal hold_match : std_logic;
+		signal hold_across_tc : std_logic;
+	BEGIN
+		hold_match <= '1' WHEN hold_valid = '1' AND hold_addr = addr(31 downto 2) ELSE '0';
+		-- The PMMU request must see this match before it can assert busy. A
+		-- fetch's address is TG68_PC, so compare that register: addr's adder and
+		-- a second compare would otherwise lead into the translation path.
+		tc_prefetch_hit <= '1' WHEN hold_across_tc = '1' AND hold_valid = '1' AND
+		                            hold_addr = TG68_PC(31 downto 2) ELSE '0';
+		-- synthesis translate_off
+		ASSERT NOT (rising_edge(clk) AND Reset = '0' AND state = "00" AND hold_across_tc = '1' AND
+		            addr(31 downto 2) /= TG68_PC(31 downto 2))
+			REPORT "TC_PREFETCH: fetch address is not TG68_PC" SEVERITY failure;
+		-- synthesis translate_on
+		fetch_hit <= '1' WHEN busstate_raw = "00" AND hold_match = '1' ELSE '0';
+		fetch_bus <= '1' WHEN busstate_raw = "00" AND fetch_hit = '0' ELSE '0';
+		fetch_a10 <= "00" WHEN fetch_done = 0 ELSE "01" WHEN fetch_done = 1 ELSE "10" WHEN fetch_done = 2 ELSE "11";
+		-- the port's room and first lane at the long's next byte (as port_room)
+		PROCESS (fetch_a10, dsack)
+		BEGIN
+			IF dsack = "10" THEN
+				fetch_room <= 1; fetch_first <= 0;
+			ELSIF dsack /= "01" THEN
+				fetch_room <= 4 - conv_integer(fetch_a10); fetch_first <= conv_integer(fetch_a10);
+			ELSIF fetch_a10(0)='1' THEN
+				fetch_room <= 1; fetch_first <= 1;
+			ELSE
+				fetch_room <= 2; fetch_first <= 0;
+			END IF;
+		END PROCESS;
+		fetch_n <= 4 - fetch_done WHEN fetch_room > 4 - fetch_done ELSE fetch_room;
+		fetch_lane <= bus_in WHEN fetch_first = 0 ELSE
+		              bus_in(23 downto 0) & X"00" WHEN fetch_first = 1 ELSE
+		              bus_in(15 downto 0) & X"0000" WHEN fetch_first = 2 ELSE
+		              bus_in(7 downto 0) & X"000000";
+		-- the long with this beat's bytes placed at fetch_done
+		PROCESS (fetch_buf, fetch_lane, fetch_done, fetch_n)
+			VARIABLE v : std_logic_vector(31 downto 0);
+		BEGIN
+			v := fetch_buf;
+			FOR k IN 0 TO 3 LOOP
+				IF k >= fetch_done AND k < fetch_done + fetch_n THEN
+					v(31-8*k downto 24-8*k) := fetch_lane(31-8*(k-fetch_done) downto 24-8*(k-fetch_done));
+				END IF;
+			END LOOP;
+			fetch_long <= v;
+		END PROCESS;
+		fetch_word <= hold_data(31 downto 16) WHEN fetch_hit = '1' AND addr(1) = '0' ELSE
+		              hold_data(15 downto 0)  WHEN fetch_hit = '1' ELSE
+		              fetch_long(31 downto 16) WHEN addr(1) = '0' ELSE
+		              fetch_long(15 downto 0);
+		-- the core takes the acknowledge unless the long has more beats to come;
+		-- a force-released beat (beat_valid low) always goes through, as today
+		fetch_ok <= '0' WHEN fetch_bus = '1' AND beat_valid = '1' AND fetch_done + fetch_n < 4 ELSE '1';
+		PROCESS (clk)
+		BEGIN
+			IF rising_edge(clk) THEN
+				IF Reset = '1' THEN
+					hold_valid <= '0'; fetch_done <= 0; fetch_buf <= (OTHERS => '0');
+					hold_addr <= (OTHERS => '0'); hold_data <= (OTHERS => '0');
+					hold_across_tc <= '0';
+				ELSIF clkena_in = '1' THEN
+					IF hold_across_tc = '1' AND clkena_lw = '1' THEN
+						hold_across_tc <= '0';
+						hold_valid <= '0';
+					END IF;
+					IF fetch_bus = '1' AND beat_valid = '1' THEN
+						IF fetch_done + fetch_n >= 4 THEN
+							fetch_done <= 0;
+							hold_valid <= '1'; hold_addr <= addr(31 downto 2); hold_data <= fetch_long;
+						ELSE
+							fetch_done <= fetch_done + fetch_n; fetch_buf <= fetch_long;
+						END IF;
+					ELSE
+						fetch_done <= 0;		-- a hit, a data beat or a released beat ends any sequence
+					END IF;
+					-- a write into the held long invalidates it (the 68030's own holding
+					-- register is not snooped either; this is the cheap safe side)
+					IF state = "11" AND addr(31 downto 2) = hold_addr THEN
+						hold_valid <= '0';
+					END IF;
+					-- Keep only the next instruction word already loaded in the
+					-- untranslated stream. Do not reuse its longword after it
+					-- has been consumed under the new translation context.
+					IF tc_enable_write = '1' THEN
+						IF hold_valid = '1' AND hold_addr = TG68_PC(31 downto 2) THEN
+							hold_across_tc <= '1';
+						ELSE
+							hold_valid <= '0';
+						END IF;
+					END IF;
+				END IF;
+			END IF;
+		END PROCESS;
+	END GENERATE;
 	nResetOut <= '0' WHEN exec(opcRESET)='1' ELSE '1';
 	
 
 	-- does shift for byte access. note active low me
 	-- should produce address error on 68000
-	memmaskmux <= memmask when addr(0) = '1' else memmask(4 downto 0) & '1';
+	-- The beat engine (SE30_PLAN.md 1.15). memmask names the operand's bytes
+	-- from its address, active low, bit 4 the byte at addr; beat_rem is what
+	-- remains and beat_n what this beat moves: to the port's boundary (a
+	-- 16-bit port: one byte at an odd address, else two), never past the
+	-- operand, and never past the long boundary of a five-byte bit field,
+	-- which the 68030 accesses as two operand cycles (UM 11.6.14 note).
+	-- memmaskmux keeps its meaning for the rest of the kernel: bits 5:4 the
+	-- strobes this beat needs, bit 3 "this is the operand's last beat".
+	beat_rem <= 5 WHEN memmask(0)='0' ELSE
+	            4 WHEN memmask(1)='0' ELSE
+	            3 WHEN memmask(2)='0' ELSE
+	            2 WHEN memmask(3)='0' ELSE
+	            1 WHEN memmask(4)='0' ELSE 0;
+	op5_now <= '1' WHEN memmask="100000" OR op5='1' ELSE '0';
+	-- The faulted cycle's size for SSW.SIZE (UM 8.2.2: the cycle's own size,
+	-- the DOB right-justified): the operand's bytes from the fault address on.
+	-- From the address, not beat_rem - the beat engine can move on while the
+	-- walker resolves the beat that faults (KNOWN ISSUES 20).
+	op_full <= '1' WHEN (datatype="10" AND beat_rem=4) OR (datatype="01" AND beat_rem=2) OR
+	                    (datatype="00" AND beat_rem=1) ELSE '0';
+	fault_op_size <= 4 WHEN datatype="10" ELSE 2 WHEN datatype="01" ELSE 1;
+	fault_op_off <= pmmu_fault_addr_out - op_start_addr;
+	-- a five-byte bit field's fifth byte is a byte cycle of its own (UM 11.6.14
+	-- note: two operand cycles), so its frame says SIZE byte (KNOWN ISSUES 20)
+	-- (KNOWN ISSUES 21, scan 2): a field's LAST cycle carries the bytes still to
+	-- go - 4, 3 or 2 at P-1..P-3, not a long - and is replayed with that size
+	fault_beat_rem <= 1 WHEN op5_now='1' AND beat_rem=1 ELSE
+	                  beat_rem WHEN op5_now='1' AND beat_rem <= 4 - conv_integer(addr(1 downto 0)) ELSE
+	                  fault_op_size WHEN op_full='1' OR op5_now='1' ELSE
+	                  fault_op_size - conv_integer(fault_op_off(2 downto 0))
+	                      WHEN fault_op_off(31 downto 3) = "00000000000000000000000000000" AND
+	                           conv_integer(fault_op_off(2 downto 0)) < fault_op_size ELSE
+	                  beat_rem;
+	PROCESS (clk)
+	BEGIN
+		IF rising_edge(clk) THEN
+			IF state(1)='1' AND op_full='1' THEN
+				op_start_addr <= addr;
+			END IF;
+		END IF;
+	END PROCESS;
+	-- The port: how many bytes it can take from this address, and which lane
+	-- the first of them rides. The 16-bit shape is a 16-bit port on lanes 0-1;
+	-- the 32-bit shape reads the width from dsack (UM Table 7-1) and the lanes
+	-- from the address (Tables 7-4, 7-7): a 32-bit port from lane A1A0, a
+	-- 16-bit port from lane A0, an 8-bit port lane 0 only.
+	PROCESS (addr, dsack)
+	BEGIN
+		IF DATA_WIDTH = 32 AND dsack = "10" THEN
+			port_room <= 1; first_lane <= 0;
+		ELSIF DATA_WIDTH = 32 AND dsack /= "01" THEN
+			port_room <= 4 - conv_integer(addr(1 downto 0)); first_lane <= conv_integer(addr(1 downto 0));
+		ELSIF addr(0)='1' THEN
+			port_room <= 1; first_lane <= 1;
+		ELSE
+			port_room <= 2; first_lane <= 0;
+		END IF;
+	END PROCESS;
+	PROCESS (beat_rem, op5_now, port_room, state)
+		VARIABLE room, cyc, n : integer range 0 to 5;
+	BEGIN
+		room := port_room;
+		-- An instruction fetch is one word a beat to the core: the fetch
+		-- pipeline advances the PC by two and reads its word from
+		-- data_read(15:0) on every fetch beat. The bus side of a fetch - the
+		-- aligned long, in the beats the port needs - is the fetch unit's
+		-- (1.15 item 8), which hands the core its word with one acknowledge.
+		IF state = "00" THEN room := 2; END IF;
+		cyc := beat_rem;
+		IF op5_now='1' AND beat_rem > 1 THEN cyc := beat_rem - 1; END IF;
+		n := beat_rem;
+		IF cyc < n THEN n := cyc; END IF;
+		IF room < n THEN n := room; END IF;
+		beat_n <= n;
+	END PROCESS;
+	beat_step <= "001" WHEN beat_n = 1 ELSE "010" WHEN beat_n = 2 ELSE
+	             "011" WHEN beat_n = 3 ELSE "100" WHEN beat_n = 4 ELSE "000";
+	g_bus32: IF DATA_WIDTH = 32 GENERATE
+		bus_in <= data_in;
+		data_write <= bus_out;
+	END GENERATE;
+	g_bus16: IF DATA_WIDTH /= 32 GENERATE
+		bus_in <= data_in & X"0000";
+		data_write <= bus_out(31 downto 16);
+	END GENERATE;
+	lane_raw <= bus_in WHEN first_lane = 0 ELSE
+	            bus_in(23 downto 0) & X"00" WHEN first_lane = 1 ELSE
+	            bus_in(15 downto 0) & X"0000" WHEN first_lane = 2 ELSE
+	            bus_in(7 downto 0) & X"000000";
+	lane_in <= fetch_word & X"0000" WHEN DATA_WIDTH = 32 AND state = "00" ELSE lane_raw;
+	byte_in <= lane_in(31 downto 24);
+	siz <= "01" WHEN fetch_bus = '1' AND fetch_done = 3 ELSE
+	       "10" WHEN fetch_bus = '1' AND fetch_done = 2 ELSE
+	       "11" WHEN fetch_bus = '1' AND fetch_done = 1 ELSE
+	       "00" WHEN fetch_bus = '1' ELSE					-- the long's bytes still to come
+	       "01" WHEN beat_rem = 1 ELSE "10" WHEN beat_rem = 2 ELSE "11" WHEN beat_rem = 3 ELSE "00";
+	memmaskmux(2 downto 0) <= memmask(2 downto 0) WHEN addr(0)='1' ELSE memmask(1 downto 0) & '1';
+	-- A beat the bus terminates with BERR ends the operand: the 68030 runs no
+	-- further cycle for it (UM 8.1.2: the faulted cycle's address and size are
+	-- what the frame holds), so a split operand's later beats never go out
+	-- (1.18; the board ran a misaligned long's second word after its first
+	-- had faulted, and stacked the second word's address).
+	-- So does a beat the PMMU faults (KNOWN ISSUES 20, the board's RTRACE,
+	-- compile 66): released with beat_valid low, it is the operand's end, so
+	-- clkena_lw latches ITS address and the operand's bytes from it (a long
+	-- at $xxxFF9 on an invalid page: the long at $xxxFF9).  Before, a split
+	-- operand's first beat released only clkena_core, the beat engine moved
+	-- to the second beat, which faulted again on the same page and was
+	-- stacked - the replay wrote the last byte alone and the first beat's
+	-- bytes were never written.
+	-- No beat_valid term: while a data fault stands the wrapper parks every
+	-- cycle and hit, so the only edge is the fault's own release; and
+	-- beat_valid carries the pace's stall (p_tail -> xs_wdata missed setup
+	-- by 2 ns at the slow corner with it, compile 67).
+	pmmu_dfault_k <= '1' WHEN pmmu_tc_en = '1' AND pmmu_fault = '1' AND pmmu_fault_is_insn_out = '0' AND
+	                          dib_sub_hit = '0' ELSE '0';
+	memmaskmux(3) <= '1' WHEN beat_n = beat_rem OR ((berr_k = '1' OR pmmu_dfault_k = '1') AND state(1) = '1') ELSE '0';
+	-- the strobe pair as a 16-bit bus would show it - nUDS/nLDS in the 16-bit
+	-- shape, and memread's record of "a single byte at an odd/even address"
+	-- in both (the sign extension and the first-beat test read it)
+	memmaskmux(5 downto 4) <= "11" WHEN beat_n = 0 ELSE
+	                          "00" WHEN beat_n >= 2 ELSE
+	                          "10" WHEN addr(0)='1' ELSE "01";
 	-- BUG #428 FIX: Gate bus strobes with pmmu_fault to prevent faulting writes from
 	-- reaching the bus. With the busy='0' override during fault (PMMU fix), UDS/LDS
 	-- would otherwise assert for one cycle before the CPU transitions to berr handling.
-	nUDS <= memmaskmux(5) OR pmmu_busy OR pmmu_fault;
-	nLDS <= memmaskmux(4) OR pmmu_busy OR pmmu_fault;
-	clkena_lw <= '1' WHEN clkena_in='1' AND memmaskmux(3)='1' AND pmmu_busy='0' ELSE '0';
+	nUDS <= memmaskmux(5) OR pmmu_busy OR pmmu_fault OR restart_squash;
+	nLDS <= memmaskmux(4) OR pmmu_busy OR pmmu_fault OR restart_squash;
+	-- A force-released final directPC beat is not a completed longword. Keep
+	-- every final-datum consumer (PC, A7, rot_cnt, micro-state) stopped until
+	-- the retry receives a real ack.
+	clkena_lw <= '1' WHEN clkena_core='1' AND memmaskmux(3)='1' AND pmmu_busy='0' AND
+	                       directpc_retry_hold='0' ELSE '0';
+	-- A parasitic instruction-side fault can release clkena_core while an RTE/RTS
+	-- data longword is in flight. That release is not a memory ack:
+	-- hold memmask/state so the same stack word retries. Do not hold the pop's
+	-- own data fault or an external/walker bus error; those must dispatch.
+	-- BUG #459 FIX: also hold directSR/directCCR pop beats (RTE SR word, RTR
+	-- CCR word; exec(directSR) persists rte1-rte5, so this covers every RTE
+	-- frame pop). Pre-fix, a parasitic insn-side fault released the SR-word
+	-- beat and FlagsSR/trap_SR/make_trace/SVmode loaded bus garbage - the
+	-- restart shadow only rolls back the 8-bit CCR, never SR-high, so a
+	-- handler RTE then restored a garbage SR (e.g. S=0 -> pops from USP).
+	-- Signal keeps its historical name; it now guards all direct-pop beats.
+	directpc_retry_hold <= '1' WHEN (exec(directPC)='1' OR exec(directSR)='1' OR
+	                                 exec(directCCR)='1') AND state="10" AND
+	                                  beat_valid='0' AND
+	                                  dib_sub_hit='0' AND berr_k='0' AND
+	                                  pmmu_walker_berr='0' AND
+	                                  (pmmu_fault='0' OR pmmu_fault_is_insn_out='1') AND
+	                                  (make_berr='0' OR
+	                                   (berr_pmmu_fault_valid='1' AND
+	                                    berr_pmmu_fault_is_insn='1'))
+	                       ELSE '0';
 	clr_berr <= '1' WHEN setopcode='1' AND trap_berr='1' ELSE '0';
+	cp_berr_ack <= cp_nocp OR trace_drop_fetch;   -- (7d B5: the initiating access's bus error, taken as no coprocessor; KNOWN ISSUES 50)
+
+	-- MMU RESTART qualifier.  Non-LASTWRITE PMMU DATA faults restart the
+	-- whole instruction; Format $A/LASTWRITE writes keep the existing replay
+	-- path.  Instruction-SPACE faults restart ONLY when the decode is actively
+	-- consuming the faulted stream word (extension/immediate mid-instruction):
+	-- without restart the instruction completes using STALE prefetch data as
+	-- its extension (silent corruption - NetBSD init died on a page-straddling
+	-- immediate).  Speculative readahead faults (no consumer) keep the old
+	-- refetch path - restarting those caused the spurious-prefetch infinite
+	-- loop (MMU_RESTART_DESIGN.md section 9); the consumer strobes are the
+	-- discriminator that section said was missing.
+	-- BUG #458 FIX (part 2/2): the second-opcode-word fetch (MOVEM mask,
+	-- DIVx.L/MULx.L/CAS2/bitfield extensions) is a CONSUMED stream word - the
+	-- set(get_2ndOPC) decode strobe is the discriminator (it fires only for
+	-- opcodes that require the 2nd word; the plain post-setopcode readahead
+	-- keeps the speculative/refetch path). Without this term the mask-word
+	-- fault classified consumer-less: no restart arm, MOVEM ran its stores on
+	-- the (would-be garbage on hardware) mask and the deferred dispatch
+	-- stacked TG68_PC ($0404, PAST the next unexecuted instruction) instead
+	-- of the restart PC ($03FE) - the resume skipped a word. With the term,
+	-- mmu_restart_pending/mmu_restart_soft arm at first-fire, the register
+	-- rollback undoes A6/Dn and the frame stacks berr_restart_pc = exe_pc, so
+	-- a plain handler RTE re-executes MOVEM from scratch. Note this alone did
+	-- NOT fix the HALT - that was the dispatch-cycle squash gap (part 1/2 at
+	-- berr_stack_fetch_squash/pmmu_req): the stale-PC prefetch re-walked the
+	-- dead page in the one uncovered cycle between setinterrupt and
+	-- micro_state=berr_fill, and pmmu_fault_was_cleared (latched by MOVEM's
+	-- own store translations) armed the double-fault guard.
+	-- KNOWN ISSUES 22: direct_data in a "00" cycle takes an immediate's word
+	-- (ea_data <= last_data_read): MOVE.L #imm whose low word faulted
+	-- (the paired isweep, 2026-10-19: a Bcc.L/BSR.L's second displacement word,
+	-- fetched in bra1/bsr2 - a fault on it armed no restart, so BSR.L's push
+	-- stayed and the re-run pushed again; case 200)
+	insn_fetch_consumer <= '1' WHEN getbrief='1' OR setnextpass='1' OR exec(update_ld)='1' OR
+	                                 ((micro_state = bra1 OR micro_state = bsr2) AND opcode(15 downto 12) = "0110" AND
+	                                  opcode(7 downto 0) = "11111111") OR
+	                                 set(get_2ndOPC)='1' OR (direct_data='1' AND state="00") OR
+	                                 micro_state = ld_nn  OR micro_state = st_nn  OR
+	                                 micro_state = ld_dAn1 OR micro_state = st_dAn1 OR
+	                                 micro_state = ld_AnXn1 OR micro_state = ld_AnXn2 OR
+	                                 micro_state = st_AnXn1 OR micro_state = st_AnXn2 OR
+	                                 micro_state = ld_AnXnbd1 OR micro_state = ld_AnXnbd2 OR micro_state = ld_AnXnbd3 OR
+	                                 micro_state = ld_229_1 OR micro_state = ld_229_2 OR
+	                                 micro_state = ld_229_3 OR micro_state = ld_229_4 OR
+	                                 micro_state = st_229_1 OR micro_state = st_229_2 OR
+	                                 micro_state = st_229_3 OR micro_state = st_229_4 OR
+	                                 -- KNOWN ISSUES 41: the PMMU EA path's own fetches (pmove_decode's "00" cycle for
+	                                 -- modes 5-7, BUG #366) - unlisted, a faulted d16 armed no restart: TC stored at A6+brief
+	                                 (micro_state = pmove_decode AND state = "00") OR
+	                                 micro_state = pmmu_ld_nn OR micro_state = pmmu_ld_dAn1 OR
+	                                 micro_state = pmmu_ld_AnXn1 OR micro_state = pmmu_ld_AnXn2 OR
+	                                 micro_state = pmmu_ld_229_1 OR micro_state = pmmu_ld_229_2 OR
+	                                 micro_state = pmmu_ld_229_3 OR micro_state = pmmu_ld_229_4
+	                        ELSE '0';
+	-- The state "00" cycles that consume the stream word they fetch (the
+	-- stream_consumed_pc count); brief-format d8(An,Xn)'s AnXn1 "00" cycle is
+	-- the next instruction's prefetch and is left out.
+	stream_word_take <= '1' WHEN state = "00" AND
+	                             (exec(update_ld)='1' OR
+	                              micro_state = ld_nn  OR micro_state = st_nn  OR
+	                              micro_state = ld_dAn1 OR micro_state = st_dAn1 OR
+	                              ((micro_state = ld_AnXn1 OR micro_state = st_AnXn1) AND
+	                               NOT (brief(8)='0' OR extAddr_Mode=0 OR (cpu(1)='0' AND extAddr_Mode=2))) OR
+	                              micro_state = ld_AnXn2 OR micro_state = st_AnXn2 OR
+	                              micro_state = ld_AnXnbd1 OR micro_state = ld_AnXnbd2 OR micro_state = ld_AnXnbd3 OR
+	                              micro_state = ld_229_1 OR micro_state = ld_229_2 OR
+	                              micro_state = ld_229_3 OR micro_state = ld_229_4 OR
+	                              micro_state = st_229_1 OR micro_state = st_229_2 OR
+	                              micro_state = st_229_3 OR micro_state = st_229_4)
+	                    ELSE '0';
+	-- KNOWN ISSUES 25: a full-format EA's stream words, from the extension word
+	-- (UM 2.2: BD SIZE 01 null, 10 word, 11 long; I/IS low bits the same for
+	-- the od).  Counting its "00" cycles took the next opcode's prefetch for a
+	-- word whenever the EA ended on a word fetch: a format $A frame resumed one
+	-- word late (A/UX's xeyes, MOVE.L $5E(A0),([-4,A6],$5E): an F-line).
+	full_ext_step <= '1' WHEN (micro_state = ld_AnXn1 OR micro_state = st_AnXn1) AND
+	                          NOT (brief(8)='0' OR extAddr_Mode=0 OR (cpu(1)='0' AND extAddr_Mode=2))
+	                 ELSE '0';
+	full_ext_state <= '1' WHEN full_ext_step = '1' OR
+	                           micro_state = ld_229_1 OR micro_state = ld_229_2 OR
+	                           micro_state = ld_229_3 OR micro_state = ld_229_4 OR
+	                           micro_state = st_229_1 OR micro_state = st_229_2 OR
+	                           micro_state = st_229_3 OR micro_state = st_229_4
+	                  ELSE '0';
+	full_bd_bytes <= "0010" WHEN brief(5 downto 4) = "10" ELSE "0100" WHEN brief(5 downto 4) = "11" ELSE "0000";
+	full_od_bytes <= "0010" WHEN brief(1 downto 0) = "10" ELSE "0100" WHEN brief(1 downto 0) = "11" ELSE "0000";
+	full_ext_bytes <= full_bd_bytes + full_od_bytes;
+	-- KNOWN ISSUES 22: a stream word used while its fetch beat was released
+	-- (UM 8.1.2: a stage B/C fault is taken when the word is used).  The
+	-- prefetcher can fetch an instruction's own extension words while decode
+	-- is idle; their fault then fires with no consumer (make_berr pending, no
+	-- restart armed) and the consumer that follows takes the garbage.
+	-- KNOWN ISSUES 29: a Bcc.W/BSR.W/DBcc fetches its displacement in its decode
+	-- cycle (Bcc.L the second word in bra1/bsr2) and the PC adder uses it later
+	-- (TG68_PC_brw, dbcc1's alignment check) - outside stream_word_take; a
+	-- released displacement made a garbage branch (or an address error)
+	brdisp_take <= '1' WHEN dib_sub_hit = '0' AND state = "00" AND beat_valid = '0' AND
+	                        ((decodeOPC = '1' AND
+	                          ((opcode(15 downto 12) = "0110" AND (opcode(7 downto 0) = "00000000" OR opcode(7 downto 0) = "11111111")) OR
+	                           (opcode(15 downto 12) = "0101" AND opcode(7 downto 3) = "11001"))) OR
+	                         ((micro_state = bra1 OR micro_state = bsr2) AND opcode(15 downto 12) = "0110" AND
+	                          opcode(7 downto 0) = "11111111"))
+	               ELSE '0';
+	stream_take_bad <= '1' WHEN dib_sub_hit = '0' AND
+	                            (brdisp_take = '1' OR
+	                             (brdisp_bad = '1' AND (micro_state = bra1 OR micro_state = bsr1 OR micro_state = bsr2 OR
+	                                                    micro_state = dbcc1)) OR
+	                             ((stream_word_take = '1' OR (direct_data = '1' AND state = "00")) AND beat_valid = '0') OR
+	                             (getbrief = '1' AND ((state(1) = '1' AND opc_buf_valid = '0') OR
+	                                                  (state = "00" AND beat_valid = '0'))))
+	                   ELSE '0';
+	ifetch_late_arm <= '1' WHEN stream_take_bad = '1' AND pmmu_tc_en = '1' AND
+	                            make_berr = '1' AND mmu_restart_pending = '0' AND
+	                            berr_pmmu_fault_valid = '1' AND berr_pmmu_fault_is_insn = '1' AND
+	                            trap_berr = '0' AND trap_mmu_berr = '0' AND
+	                            berr_exception_active = '0' AND cp_bf_now = '0'
+	                   ELSE '0';
+	pmmu_fault_restart_live <= '1' WHEN pmmu_tc_en = '1' AND
+	                                     pmmu_fault = '1' AND
+	                                     (pmmu_fault_is_insn_out = '0' OR insn_fetch_consumer = '1') AND
+	                                     pmmu_fault_lastwrite_ok = '0'
+	                            ELSE '0';
+	-- Latched PMMU fault metadata can outlive the bus-error transaction while
+	-- the exception path stacks, fetches the handler, or services an unrelated
+	-- trap.  Do not let that stale metadata request a restart rollback; the
+	-- transaction flag is mmu_restart_pending, with this live same-cycle term for
+	-- faults dispatched before the flag is registered.
+	pmmu_fault_restart_dispatch <= '1' WHEN TG68_PC(0) = '0' AND
+	                                         ((mmu_restart_pending = '1' AND make_berr = '1') OR
+	                                          (pmmu_fault_restart_live = '1' AND
+	                                           pmmu_fault_dispatched = '0' AND
+	                                           berr_exception_active = '0' AND
+	                                           trap_berr = '0' AND trap_mmu_berr = '0'))
+	                                ELSE '0';
+	-- REGISTERED-ONLY: the live-fault terms placed this signal (via the
+	-- Group-2 trapmake suppression) in the middle of the cpu_ack->regfile
+	-- setup cone (~-7.4 worst path through mmu_restart_active~2/trapmake~34).
+	-- The suppression acts on trapmake DOWNSTREAM of the latched trap causes,
+	-- so the one-cycle-later registered window still gates every dispatchable
+	-- Group-2 trap: dispatch needs setinterrupt, which follows trapmake by a
+	-- cycle. (Same-cycle dispatch/rollback keep their live terms - those are
+	-- correctness-critical; this signal only feeds the trap squash.)
+	mmu_restart_active <= mmu_restart_pending;
+	mmu_restart_restore_now <= '1' WHEN mmu_restart_restore = '1' OR
+	                                      (setinterrupt = '1' AND pmmu_fault_restart_dispatch = '1')
+	                           ELSE '0';
+
+	-- WinUAE-derived Format $A (LASTWRITE) eligibility for a PMMU data-write
+	-- fault. Per WinUAE (Exception_mmu030 / genastore_2 / gen_set_fault_pc):
+	-- a write fault gets the short, single-write-replayable Format $A frame
+	-- when this write is the LAST (or only) bus cycle the instruction
+	-- performs; every other fault (any read - Table 8-6 - CAS's locked write,
+	-- a non-final MOVEM register, any MOVEP byte, or an instruction fetch)
+	-- gets the long Format $B frame. Effective RW follows the same
+	-- live-vs-latched precedence as the SSW(6)/RW construction below
+	-- (pmmu_fault live for same-edge dispatch, the first-fire latch for the
+	-- deferred make_mmu_berr path). Conservative by construction: MOVEM,
+	-- CAS, and MOVEP are excluded (matches WinUAE exactly - WinUAE never
+	-- calls gen_set_fault_pc for MOVEP, so every MOVEP byte-write fault is
+	-- unconditionally Format $B, unlike MOVEM which is excluded only while
+	-- more registers remain), so any case this doesn't positively recognize
+	-- falls back to the existing, already-correct long-frame path.
+	pmmu_fault_effective_rw <= pmmu_fault_rw_out WHEN pmmu_fault = '1' ELSE berr_pmmu_fault_rw;
+	-- JSR and BSR are not eligible either (KNOWN ISSUES 20, the board's
+	-- RTRACE, compile 68): their return-address push is followed by the jump,
+	-- so a short frame resuming at the next instruction skipped the
+	-- subroutine and left the return address on the stack - the Mac
+	-- environment's address error as its stack grew onto a fresh page.
+	-- WinUAE pushes them outside genastore (no gen_set_fault_pc): the long
+	-- frame, and the call re-executed.
+	pmmu_fault_lastwrite_ok <= '1' WHEN pmmu_fault_effective_rw = '0' AND locked_rmw_active = '0' AND
+	                                    exe_opcode(15 downto 6) /= "0100111010" AND      -- JSR
+	                                    exe_opcode(15 downto 8) /= x"61" AND             -- BSR
+	                                    -- a five-byte bit field's write cycle that leaves bytes still
+	                                    -- to go is not the last write.  The cycles split at the long
+	                                    -- boundaries (1+4, 2+3, 3+2, 4+1 bytes by A1A0), so the last
+	                                    -- is the one whose bytes reach the boundary: beat_rem <= 4 - A1A0
+	                                    -- (KNOWN ISSUES 21, scan 2: "beat_rem > 1" refused the 4-, 3- and
+	                                    -- 2-byte last cycles of a field at P-1..P-3 and re-ran it)
+	                                    NOT (op5_now = '1' AND beat_rem > 4 - conv_integer(addr(1 downto 0))) AND
+	                                    NOT ((exec(movem_action) = '1' OR movem_actiond = '1') AND movem_run = '1') AND
+	                                    NOT (micro_state = movep1 OR micro_state = movep2 OR micro_state = movep3 OR
+	                                         micro_state = movep4 OR micro_state = movep5)
+	                           ELSE '0';
 	
 	PROCESS (clk, nReset)
 	BEGIN
@@ -1549,7 +2567,7 @@ ALU: TG68K_ALU
 			syncReset <= "0000";
 			Reset <= '1'; 
 	  	ELSIF rising_edge(clk) THEN
-			IF clkena_in='1' THEN
+			IF clkena_core='1' THEN
 				syncReset <= syncReset(2 downto 0)&'1';
 				Reset <= NOT syncReset(3);	
 			END IF;
@@ -1567,7 +2585,15 @@ ALU: TG68K_ALU
 	END PROCESS;
 
 	rte_mmu_fix_dest <= rte_mmu_fix_opcode(11 downto 9);
-	rte_mmu_fix_size <= "00" when rte_mmu_fix_opcode(15 downto 12) = "0001" else
+	-- TST.{B,W,L} <ea>: read + CCR only, no register destination. The commit
+	-- is the CCR update (identical N/Z, V=C=0 semantics to MOVE - the
+	-- existing ccr_value logic applies) plus the length-aware skip. With
+	-- MuForce resident, program launches routinely Enforcer-probe guarded
+	-- addresses with TST; without commit support every launch loops forever.
+	rte_mmu_fix_is_tst <= '1' when rte_mmu_fix_opcode(15 downto 8) = "01001010" AND
+	                                rte_mmu_fix_opcode(7 downto 6) /= "11" else '0';
+	rte_mmu_fix_size <= rte_mmu_fix_opcode(7 downto 6) when rte_mmu_fix_is_tst = '1' else
+	                   "00" when rte_mmu_fix_opcode(15 downto 12) = "0001" else
 	                   "10" when rte_mmu_fix_opcode(15 downto 12) = "0010" else
 	                   "01";
 	rte_fmt_a_replay_needed <= '1' when
@@ -1583,25 +2609,61 @@ ALU: TG68K_ALU
 	rte_mmu_fix_write <= '1' when
 		rte_mmu_fix_armed = '1' AND
 		micro_state = rte5 AND
-		rot_cnt = "000001" AND
+		-- Commit on the SECOND-TO-LAST frame pop, not the last one. The final
+		-- rte5 cycle launches the first post-RTE opcode fetch from TG68_PC on
+		-- the same edge the last-pop commit would register its +2, so a
+		-- last-pop commit resumes the stream AT the frame PC: the completed
+		-- instruction re-executes (re-faulting on the unrepaired page - the
+		-- MuForce ghost-fault/PC-walk halt) and every later frame PC is
+		-- attributed +2 off. All commit inputs (SSW pop 0, opcode pop 3, DIB
+		-- pop 9, version word pop 11) are captured well before pop 20.
+		rot_cnt = "000010" AND
 		rte_format_word(15 downto 12) = "1011" AND
-		-- CONTINUE-PAST FIX (2026-06-21): bit 9 NO LONGER gates the register
-		-- writeback. Mac OS BERR-protected probes clear DF and RTE to "continue
-		-- past" WITHOUT setting SSW bit 9 (the PMMU software-fix request), so the
-		-- faulted instruction's destination register was never written from the
-		-- handler-supplied DIB -> the probe's validity check (and.l/sub.l a6/beq on
-		-- the dest reg at $A0DC1E) ran on a garbage register -> derail -> vector-2
-		-- storm -> Sad Mac. Fire the writeback for BOTH bit9=1 (PMMU) and bit9=0
-		-- (OS) continue-past frames; PC+2 stays gated on bit9 at the TG68_PC mux so
-		-- the OS case keeps the next-instruction PC restored from the stacked frame.
+		-- Software completion triggers: the MuLibs bit-9 softfix marker, OR the
+		-- genuine MC68030 UM 8.2.2 protocol (Enforcer/MuForce): handler filled
+		-- the Data Input Buffer and CLEARED DF on a pure-DATA read frame.
+		-- All pipeline continuation/rerun bits must be clear; stage-B uses FB/RB,
+		-- and stage-C uses FC/RC while still stacking DF=0.
+		-- Validated by tb_mmu_badfeed_softfix_recovery (DF-clear, NO bit-9:
+		-- captures SSW=$0041/DIB=$BADFEED0 and must commit) - without this the
+		-- restart model re-executes Enforcer-completed reads forever (hardware:
+		-- MuForce infinite fault loop at $4006D28A reading $2C00).
+		(rte_mmu_fix_ssw(9) = '1' OR
+		 (rte_mmu_fix_ssw(15) = '0' AND rte_mmu_fix_ssw(14) = '0' AND
+		  rte_mmu_fix_ssw(13) = '0' AND rte_mmu_fix_ssw(12) = '0')) AND
 		rte_mmu_fix_ssw(8) = '0' AND
 		rte_mmu_fix_ssw(7) = '0' AND
 		rte_mmu_fix_ssw(6) = '1' AND
-		-- Source EA: (An) [mode 010] OR (d16,An) [mode 101] -- the two Mac OS
-		-- handle-probe forms (movea.l (a1),a0 and move.l $38(a6),d0). Both leave a
-		-- clean DIB at frame+$2C and have no EA-register write-back side effects.
+		-- (not a split operand's later cycle: its DIB holds only the bytes
+		-- remaining - the replay joins them to the first ones, KNOWN ISSUES 49)
+		dacc_split = '0' AND
+		-- (nor a traced one: the commit skips the instruction, so its trace
+		-- would be lost - the replay re-runs it and it traces, UM 8.1.7)
+		FlagsSR(7) = '0' AND
+		-- Side-effect-free FIXED-LENGTH source EA modes only: (An), (d16,An),
+		-- (xxx).W, (xxx).L, (d16,PC). The commit skips the whole
+		-- instruction (rte_mmu_fix_len below), so post-increment/pre-decrement
+		-- sources (modes 011/100) are EXCLUDED - their An side effect was
+		-- rolled back at dispatch and would be lost. MuForce completes faults
+		-- on all of these forms (hardware: infinite Enforcer loop on
+		-- MOVE.L (d16,A6),D5 = $2A6E - only mode 010 was whitelisted, the
+		-- softfix never committed, and the re-executed read refaulted on the
+		-- hot fault-ATC entry forever).
+		-- BUG #461 FIX: indexed modes 110 (d8,An,Xn) and 111/011 (d8,PC,Xn)
+		-- are EXCLUDED from the commit fast-path: they admit 68020 full-format
+		-- extensions (bd16/bd32, memory-indirect, 2-4 ext words) which the
+		-- stacked frame cannot distinguish from brief format, and
+		-- rte_mmu_fix_len assumes ONE extension word - a committed full-format
+		-- MOVE resumed INSIDE its own displacement and executed garbage.
+		-- Declining here arms the DIB-substitution re-execution path instead
+		-- (dib_sub_valid requires rte_mmu_fix_write='0'), which re-runs the
+		-- whole EA calculation and is correct for every extension format.
 		(rte_mmu_fix_opcode(5 downto 3) = "010" OR
-		 rte_mmu_fix_opcode(5 downto 3) = "101") AND
+		 rte_mmu_fix_opcode(5 downto 3) = "101" OR
+		 (rte_mmu_fix_opcode(5 downto 3) = "111" AND
+		  (rte_mmu_fix_opcode(2 downto 0) = "000" OR
+		   rte_mmu_fix_opcode(2 downto 0) = "001" OR
+		   rte_mmu_fix_opcode(2 downto 0) = "010"))) AND
 		-- MOVE.{B,W,L} to Dn (mode 000)
 		((rte_mmu_fix_opcode(8 downto 6) = "000" AND
 		  (rte_mmu_fix_opcode(15 downto 12) = "0001" OR
@@ -1610,11 +2672,101 @@ ALU: TG68K_ALU
 		-- MOVEA.{W,L} to An (mode 001, no byte form)
 		 (rte_mmu_fix_opcode(8 downto 6) = "001" AND
 		  (rte_mmu_fix_opcode(15 downto 12) = "0010" OR
-		   rte_mmu_fix_opcode(15 downto 12) = "0011")))
+		   rte_mmu_fix_opcode(15 downto 12) = "0011")) OR
+		-- TST.{B,W,L}: CCR-only commit (no register write)
+		 rte_mmu_fix_is_tst = '1')
 		else '0';
+	-- Committed-instruction length: opcode word + source EA extension words.
+	-- (An)=0 ext; (d16,An)/(d8,An,Xn)/(xxx).W/(d16,PC)/(d8,PC,Xn)=1 ext;
+	-- (xxx).L=2 ext. Dest is always Dn/An (no dest extensions).
+	rte_mmu_fix_len <= "010" when rte_mmu_fix_opcode(5 downto 3) = "010" else
+	                   "110" when (rte_mmu_fix_opcode(5 downto 3) = "111" AND
+	                               rte_mmu_fix_opcode(2 downto 0) = "001") else
+	                   "100";
 	rte_mmu_fix_commit <= rte_mmu_fix_write AND clkena_lw;
+	-- KNOWN ISSUES 48: "the RTE instruction expects the entire operation to
+	-- have been completed if the RM bit is set and the DF bit is cleared"
+	-- (UM 8.2.2) - the handler emulated the CAS, CAS2 or TAS, so none of it
+	-- runs again: resume at the next instruction, the frame's +$30
+	berr_trace_dlen <= berr_frame_pc - berr_pmmu_fault_ia;
+	rte_fmt_a_trace <= '1' when clkena_lw = '1' AND micro_state = rte5 AND rot_cnt = "000010" AND
+	                            rte_format_word(15 downto 12) = "1010" AND
+	                            rte_fmt_a_state1(8) = '1' AND rte_fmt_a_state1(7) = '1' else '0';
+	rte_rmc_skip <= '1' when clkena_lw = '1' AND micro_state = rte5 AND rot_cnt = "000010" AND
+	                         rte_format_word(15 downto 12) = "1011" AND rte_mmu_fix_armed = '1' AND
+	                         rte_mmu_fix_ssw(8) = '0' AND rte_mmu_fix_ssw(7) = '1' else '0';
+	-- The armed substitution matches the re-executed access (1.18). The MC68030
+	-- runs no bus cycle for a data access its handler completed in software
+	-- (UM 8.2.1: with DF clear "it assumes that the data input buffer value on
+	-- the stack is valid for a read or that the data has been correctly written
+	-- to memory for a write"), whatever the instruction: the Mac's Memory
+	-- Manager completes CMP.L (d16,A6),D6 this way (MODE32's zone check, RAM
+	-- $22F0 on the board; the ROM's own at $4080E606 is a MOVE), and an empty
+	-- slot or super slot bus-errors a re-run forever.  So the match is made
+	-- before any cycle goes out - dib_sub_pre, which the wrapper answers as a
+	-- hit (tg68k.v s_hit).  KNOWN ISSUES 47: it matches the operand's ordinal,
+	-- not its address (1.18's) - every access the instruction made before the
+	-- fault (dacc_log) and the completed one (the DIB; a write dropped) - so
+	-- an instruction whose later access faults too (MOVEM, ADD Dn,<ea>) still
+	-- finishes.  The faulted ordinal's direction must be the frame's (RW).
+	dib_sub_pre <= '1' when dib_sub_valid = '1' AND dib_sub_fresh = '0' AND state(1) = '1' AND
+	                         dacc_ord(5) = '0' AND
+	                         (dacc_ord(4 downto 0) < dacc_k OR
+	                          (dacc_ord(4 downto 0) = dacc_k AND pmmu_rw = dib_sub_rw))
+	               else '0';
+	-- a translation that faults again (an MMU library's page still invalid)
+	-- is released by the wrapper as a fault; the kernel takes it as the hit
+	dib_sub_out <= dib_sub_pre AND NOT pmmu_fault;
+	dib_sub_hit <= dib_sub_pre;
+	dacc_done  <= '1' when clkena_lw = '1' AND state(1) = '1' AND (beat_valid = '1' OR dib_sub_hit = '1') AND
+	                       berr_k = '0' AND pmmu_dfault_k = '0' AND make_berr = '0' AND trap_berr = '0' else '0';
+	dacc_fault <= '1' when clkena_lw = '1' AND state(1) = '1' AND (berr_k = '1' OR pmmu_dfault_k = '1') AND
+	                       make_berr = '0' AND trap_berr = '0' else '0';
+	bf_ext_next <= last_data_in(23 downto 16) WHEN beat_n = 2 ELSE
+	               last_data_in(15 downto 8) WHEN beat_n = 3 ELSE
+	               last_data_in(7 downto 0) WHEN beat_n = 4 ELSE
+	               last_data_in(31 downto 24);
+	dacc_wa <= dacc_bank & dacc_ord(4 downto 0);
+	dacc_ra <= NOT dacc_bank & dacc_ord(4 downto 0);
+	PROCESS (clk)   -- the log: one M10K, written by a read operand, read by the replay
+	BEGIN
+		IF rising_edge(clk) THEN
+			IF dacc_done = '1' AND state = "10" AND dacc_ord(5) = '0' THEN
+				dacc_log(conv_integer(dacc_wa)) <= bf_ext_next & data_read;
+			END IF;
+			dacc_q <= dacc_log(conv_integer(dacc_ra));
+		END IF;
+	END PROCESS;
+	PROCESS (clk)
+	BEGIN
+		IF rising_edge(clk) THEN
+			-- an instruction's last write ends on the edge the next opcode is
+			-- taken (setopcode): the operand is still the old instruction's
+			IF Reset = '1' THEN
+				dacc_ord <= (OTHERS => '0'); dacc_bank <= '0'; dacc_kvalid <= '0';
+			ELSE
+				IF dacc_fault = '1' THEN
+					dacc_bank <= NOT dacc_bank;
+					dacc_k <= dacc_ord(4 downto 0);
+					dacc_kvalid <= NOT dacc_ord(5) AND NOT cp_bf_now;
+					dacc_part <= last_data_in;
+					dacc_rem <= beat_rem;
+					IF op_full = '0' AND beat_rem < 4 THEN
+						dacc_split <= '1';
+					ELSE
+						dacc_split <= '0';
+					END IF;
+				END IF;
+				IF setopcode = '1' AND clkena_lw = '1' THEN
+					dacc_ord <= (OTHERS => '0');
+				ELSIF dacc_done = '1' AND dacc_ord(5) = '0' THEN
+					dacc_ord <= dacc_ord + 1;
+				END IF;
+			END IF;
+		END IF;
+	END PROCESS;
 	rte_mmu_fix_ccr_update <= '1' when rte_mmu_fix_commit = '1' AND
-		rte_mmu_fix_opcode(8 downto 6) = "000" else '0';
+		(rte_mmu_fix_opcode(8 downto 6) = "000" OR rte_mmu_fix_is_tst = '1') else '0';
 
 	PROCESS (Flags, rte_mmu_fix_size, rte_mmu_fix_input_buffer)
 	BEGIN
@@ -1639,38 +2791,100 @@ ALU: TG68K_ALU
 		END CASE;
 	END PROCESS;
 
-PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, memread, memmask, data_read)
+PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, memread, memmask, data_read, dib_sub_hit, dib_sub_data, dacc_ord, dacc_k, dacc_q, dacc_part, dacc_rem, dacc_split, beat_n, byte_in, lane_in, bus_in, beat_rem, op_size)
 	BEGIN
-		IF memmaskmux(4)='0' THEN
-			data_read <= last_data_in(15 downto 0)&data_in;
-		ELSE
-			data_read <= last_data_in(23 downto 0)&data_in(15 downto 8);
+		-- this beat's bytes appended to what earlier beats brought (1.15 item 5);
+		-- a beat that moves nothing keeps the old word-wide stream timing
+		CASE beat_n IS
+			WHEN 1 => data_read <= last_data_in(23 downto 0)&lane_in(31 downto 24);
+			WHEN 2 => data_read <= last_data_in(15 downto 0)&lane_in(31 downto 16);
+			WHEN 3 => data_read <= last_data_in(7 downto 0)&lane_in(31 downto 8);
+			WHEN 4 => data_read <= lane_in;
+			WHEN OTHERS => data_read <= last_data_in(23 downto 0)&bus_in(31 downto 24);
+		END CASE;
+		-- a byte or word operand is sign-extended: its size is beat_rem on its
+		-- first beat (the previous beat strobed nothing) and op_size after.
+		-- (Before 1.15 the strobe history stood in for the size: "first beat"
+		-- or "an odd word's two single-byte beats" - true on a 16-bit port only.)
+		-- DIB substitution: the software-completed read's data (the DIB) or an
+		-- earlier operand's from the log, in place of the beats (KNOWN ISSUES
+		-- 47) - before the sign extension: the DIB is the operand right-justified
+		IF dib_sub_hit='1' THEN
+			IF dacc_ord(4 downto 0) = dacc_k THEN
+				-- a split operand: its bytes read before the fault, then the
+				-- DIB's remaining ones, right-justified (KNOWN ISSUES 49)
+				IF dacc_split = '1' AND dacc_rem = 1 THEN
+					data_read <= dacc_part(23 downto 0) & dib_sub_data(7 downto 0);
+				ELSIF dacc_split = '1' AND dacc_rem = 2 THEN
+					data_read <= dacc_part(15 downto 0) & dib_sub_data(15 downto 0);
+				ELSIF dacc_split = '1' AND dacc_rem = 3 THEN
+					data_read <= dacc_part(7 downto 0) & dib_sub_data(23 downto 0);
+				ELSE
+					data_read <= dib_sub_data;
+				END IF;
+			ELSE
+				data_read <= dacc_q(31 downto 0);
+			END IF;
 		END IF;
-		IF memread(0)='1' OR (memread(1 downto 0)="10" AND memmaskmux(4)='1')THEN
+		IF (memread(1 downto 0)="11" AND beat_rem <= 2) OR (memread(1 downto 0)/="11" AND op_size <= 2) THEN
 			data_read(31 downto 16) <= (OTHERS=>data_read(15));
-		END IF;	
+		END IF;
 		
 		IF rising_edge(clk) THEN	
 			IF clkena_lw='1' AND state="10" THEN
-				IF memmaskmux(4)='0' THEN
-					bf_ext_in <= last_data_in(23 downto 16);
+				-- the fifth byte of a bit field: the one the 32-bit stream overflows
+				-- (an earlier operand replayed: the logged one, KNOWN ISSUES 49)
+				IF dib_sub_hit='1' AND dacc_ord(4 downto 0) /= dacc_k THEN
+					bf_ext_in <= dacc_q(39 downto 32);
 				ELSE
-					bf_ext_in <= last_data_in(31 downto 24);
+					bf_ext_in <= bf_ext_next;
 				END IF;
 			END IF;	
 			IF Reset='1' THEN
 				last_data_read <= (OTHERS => '0');
-			ELSIF clkena_in='1' THEN
-				IF state="00" OR exec(update_ld)='1' THEN 
-					last_data_read <= data_read;
-					IF state(1)='0' AND memmask(1)='0' THEN
-						last_data_read(31 downto 16) <= last_opc_read;
-					ELSIF state(1)='0' OR memread(1)='1' THEN
-						last_data_read(31 downto 16) <= (OTHERS=>data_in(15));
+			ELSIF clkena_core='1' THEN
+				-- beat_valid: a clkena edge released by a PMMU fault is a
+				-- FORCE-COMPLETED beat (cpu_wrapper unblocks clkena_core on
+				-- pmmu_fault so the exception can dispatch) carrying stale
+				-- bus garbage. The wrapper's beat_valid is the TRUE ready-ack
+				-- qualifier: hold the stream latches on invalid beats. This
+				-- replaces the earlier live-fault kind-scoped gate (which
+				-- raced: pmmu_fault stays match-held across a fault's whole
+				-- drain window while REAL ready-acked beats complete).
+				IF beat_valid='1' OR dib_sub_hit='1' THEN
+					IF state="00" OR exec(update_ld)='1' THEN
+						-- data_read already carries a byte or word operand
+						-- sign-extended by its size (1.15 item 5, above).  The
+						-- old "OR memread(1)='1'" term re-extended here from
+						-- the strobe history - "the previous beat strobed
+						-- nothing", a byte or word on the 16-bit kernel, but
+						-- also a long in ONE beat on the 32-bit port - and so
+						-- zeroed the upper word of the first operand of CMPM.L
+						-- and ADDX.L/SUBX.L -(Ay),-(Ax) when it was aligned:
+						-- PC Exchange's 11-byte name compare found every name
+						-- unequal (KNOWN ISSUES 9, 2026-10-06; sim/cpfpu
+						-- PROG=cmpm).  A fetch's word keeps its extension.
+						last_data_read <= data_read;
+						IF state(1)='0' AND memmask(1)='0' THEN
+							last_data_read(31 downto 16) <= last_opc_read;
+						ELSIF state(1)='0' THEN
+							last_data_read(31 downto 16) <= (OTHERS=>lane_in(31));
+						END IF;
+					END IF;
+					IF dib_sub_hit='1' AND dacc_split='1' AND dacc_ord(4 downto 0) = dacc_k THEN
+						-- the replayed split operand's beats before its fault: the
+						-- bytes they brought the first time (KNOWN ISSUES 49)
+						last_data_in <= dacc_part;
+					ELSE
+						CASE beat_n IS
+							WHEN 1 => last_data_in <= last_data_in(23 downto 0)&lane_in(31 downto 24);
+							WHEN 3 => last_data_in <= last_data_in(7 downto 0)&lane_in(31 downto 8);
+							WHEN 4 => last_data_in <= lane_in;
+							WHEN 2 => last_data_in <= last_data_in(15 downto 0)&lane_in(31 downto 16);
+							WHEN OTHERS => last_data_in <= last_data_in(15 downto 0)&bus_in(31 downto 16);
+						END CASE;
 					END IF;
 				END IF;
-				last_data_in <= last_data_in(15 downto 0)&data_in(15 downto 0);
-				
 			END IF;
 		END IF;
 				long_start <= to_bit(NOT memmask(1));
@@ -1678,20 +2892,21 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 	END PROCESS;
 
 	-- RTE format word latch: Capture the format/vector word during rte3->rte4 transition.
-	-- Bus cycle pipeline: setstate/memmask from micro_state N execute during micro_state N+1.
-	-- rte2 sets up the format word read (setstate="10", datatype="01"), which executes
-	-- during rte3's bus cycle. Use clkena_in (not clkena_lw) so the latch captures
-	-- data_in on every bus clock while in rte3 - this ensures the format word is
-	-- captured even if memmaskmux(3) gates clkena_lw on certain hardware paths.
-	-- Use raw data_in (16-bit bus input) which is guaranteed valid at clkena_in time.
+	-- clkena_core is also asserted when a PMMU fault force-completes a bus cycle, so
+	-- only a real accepted beat (or an explicit DIB substitution) may update it.
 	PROCESS (clk)
 	BEGIN
 		IF rising_edge(clk) THEN
 			IF Reset='1' THEN
 				rte_format_word <= (others => '0');
-			ELSIF clkena_in='1' THEN
+			ELSIF clkena_core='1' THEN
 				IF micro_state = rte3 AND next_micro_state = rte4 THEN
-					rte_format_word <= data_in;
+					IF dib_sub_hit='1' THEN
+						rte_format_word <= dib_sub_data(15 downto 0);
+					ELSIF beat_valid='1' THEN
+						-- the assembled word: on an odd stack it takes two beats (Prince of Persia, IIci)
+						rte_format_word <= data_read(15 downto 0);
+					END IF;
 				END IF;
 			END IF;
 		END IF;
@@ -1710,6 +2925,7 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 				rte_saved_mbit <= '0';
 				rte_saved_sr_high <= x"27";
 				rte_saved_a7 <= (others => '0');
+				rte_a7_take <= '0';
 				a7_is_msp <= '0';  -- ISP active after reset (M=0)
 			ELSIF clkena_lw='1' THEN
 				-- Save M bit before any SR modification that could change it.
@@ -1724,6 +2940,13 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 					rte_saved_sr_high <= FlagsSR; -- Save full high byte (T, S, M, I)
 					rte_saved_a7 <= regfile(15);
 					rte_saved_ccr <= Flags;  -- BUG #397: Save CCR before directSR
+					rte_a7_take <= '1';
+				END IF;
+				-- A7 = the frame's SR read address: regfile(15) can still lack the previous
+				-- instruction's A7 update (MOVEM (A7)+ then RTE: the format error stacked 32 bytes low)
+				IF micro_state = rte1 AND rte_a7_take = '1' THEN
+					rte_saved_a7 <= regfile(15);
+					rte_a7_take <= '0';
 				END IF;
 				IF exec(to_SR)='1' THEN
 					rte_saved_mbit <= FlagsSR(4);
@@ -1735,8 +2958,20 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 					a7_is_msp <= '0';
 				END IF;
 				-- Track M-bit swaps via exec(to_SR) (MOVE to SR, ANDI/ORI/EORI to SR)
-				IF exec(to_SR)='1' AND cpu(1)='1' AND FlagsSR(5)='1' AND SRin(5)='1' AND SRin(4) /= FlagsSR(4) THEN
+				-- BUG #467 FIX: qualify on preSVmode (same as the A7 regfile swap in
+				-- the regfile process), not FlagsSR(5). In a deferred S-change window
+				-- the two can disagree, letting the alias flag update without the
+				-- A7/shadow exchange (or vice versa) and desyncing later
+				-- MOVEC $803/$804 A7-aliasing decisions.
+				IF exec(to_SR)='1' AND cpu(1)='1' AND preSVmode='1' AND SRin(5)='1' AND SRin(4) /= FlagsSR(4) THEN
 					a7_is_msp <= SRin(4);
+				END IF;
+				-- STOP #imm loads the whole immediate into SR (set_stop path). Its
+				-- new S/M (data_read(13)/data_read(12)) selects the active A7 just as
+				-- MOVE-to-SR does. Track the shadow A7 aliases when it changes M while
+				-- staying supervisor. (BUG #467: preSVmode, matching the A7 load.)
+				IF set_stop='1' AND cpu(1)='1' AND preSVmode='1' AND data_read(13)='1' AND data_read(12) /= FlagsSR(4) THEN
+					a7_is_msp <= data_read(12);
 				END IF;
 				IF setopcode='1' THEN
 					format1_chain_active <= '0';
@@ -1748,6 +2983,111 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 					END IF;
 				ELSIF micro_state = rte5 AND rot_cnt = "000001" AND format1_chain_active='1' THEN
 					format1_chain_active <= '0';
+				END IF;
+			END IF;
+		END IF;
+	END PROCESS;
+
+	-- Sticky per-datum poison: beat_valid is sampled per clkena edge, but a
+	-- multi-beat datum (long read) is CONSUMED edges after its beats complete.
+	-- A fault-released beat (beat_valid=0) poisons data_read at the release
+	-- edge; by the consumption edge the live fault has deasserted (request-
+	-- match drops it when busstate moves on) and cpu_req is low, so beat_valid
+	-- is innocently 1 again - the id12 hardware capture showed the fork-return
+	-- RTE popping PC=0 assembled from a suppressed walk's stale zero data while
+	-- memory held the correct PC. The flag remembers the poison across edges;
+	-- it dies at the instruction boundary (restart refetches) or at dispatch
+	-- (the fault exception takes over). DIB-substituted beats carry injected
+	-- GOOD data and must not poison.
+	PROCESS (clk)
+	BEGIN
+		IF rising_edge(clk) THEN
+			IF Reset='1' THEN
+				bus_beat_poisoned <= '0';
+				bus_datum_dirty <= '0';
+				ea_to_pc_datum_invalid <= '0';
+				brdisp_bad <= '0';
+				soft_pc_dead <= '0';
+			ELSIF clkena_core='1' THEN
+				-- Clear when the machine ENTERS exception microcode (the
+				-- abandoned datum's instruction is preempted; the vector
+				-- fetch and frame pops must not be blocked) or at the
+				-- instruction boundary. NOT on trapmake: that is only the
+				-- PENDING flag - it rises mid-instruction while the faulted
+				-- RTE still runs, which is exactly the window to protect.
+				IF setopcode='1' OR
+				   micro_state = trap0 OR micro_state = trap00 OR
+				   micro_state = berr_fill OR micro_state = berr1 OR
+				   micro_state = int1 THEN
+					bus_beat_poisoned <= '0';
+					bus_datum_dirty <= '0';
+					ea_to_pc_datum_invalid <= '0';
+				ELSIF beat_valid='0' AND dib_sub_hit='0' AND state /= "01" THEN
+					bus_beat_poisoned <= '1';
+					-- ld_229_3 consumes the longword pointer for a 68020/030
+					-- full-format memory-indirect EA. If that data read was
+					-- force-released by a PMMU fault, addr is assembled from stale
+					-- bus data. Keep this datum-specific mark until fault dispatch;
+					-- the instruction-wide poison cannot be used here because an
+					-- unrelated speculative fetch may legitimately be discarded by
+					-- the eventual control transfer.
+					IF state = "10" AND micro_state = ld_229_3 THEN
+						ea_to_pc_datum_invalid <= '1';
+					END IF;
+					-- A qualifying directPC beat is retried without advancing the
+					-- mask or the data assembler, so it has not dirtied the datum.
+					-- Preserve any older dirtiness; a clean retried non-final beat
+					-- below clears it before the final commit.
+					IF directpc_retry_hold='1' THEN
+						bus_datum_dirty <= bus_datum_dirty;
+					-- bus_beat_poisoned is instruction-wide, but the directPC
+					-- datum is a DATA read. A released instruction fetch
+					-- (state="00") must not mark that separate RTE/RTS pop
+					-- dirty: on hardware it can occur on a clkena_lw=0 edge
+					-- immediately before the clean pop completion, causing the
+					-- old dirty value to veto PC=$572C even though both stack
+					-- words were accepted. Only an invalid DATA-read beat can
+					-- corrupt the directPC datum. A datum completes at
+					-- clkena_lw; the dirty mark dies with it.
+					ELSIF state = "10" THEN
+						IF clkena_lw='1' THEN
+							bus_datum_dirty <= '0';
+						ELSE
+							bus_datum_dirty <= '1';
+						END IF;
+					END IF;
+				ELSIF state = "10" AND beat_valid='1' AND clkena_lw='0' THEN
+					-- A valid non-final beat after a force release starts the
+					-- longword again. Clear the old dirtiness now so the later
+					-- final-beat commit sees a clean two-beat datum. If the
+					-- invalid first half is followed directly by only the final
+					-- half, this transition never occurs and the commit remains
+					-- blocked.
+					bus_datum_dirty <= '0';
+				ELSIF clkena_lw='1' THEN
+					bus_datum_dirty <= '0';
+				END IF;
+				-- KNOWN ISSUES 22: a JMP/JSR (xxx).L or d16(PC) target built from
+				-- a released stream word is garbage too; hold the PC for the
+				-- restart (an odd garbage target would also block its dispatch)
+				IF stream_take_bad='1' AND setopcode='0' AND
+				   (make_berr='1' OR mmu_restart_pending='1' OR (pmmu_tc_en='1' AND pmmu_fault='1')) THEN
+					ea_to_pc_datum_invalid <= '1';
+				END IF;
+				-- KNOWN ISSUES 23: a control transfer under a fetch-fault restart
+				IF setopcode='1' OR micro_state = trap0 OR micro_state = trap00 OR
+				   micro_state = berr_fill OR micro_state = berr1 OR micro_state = int1 THEN
+					soft_pc_dead <= '0';
+				ELSIF (exec(ea_to_pc)='1' AND (mmu_restart_pending='1' OR stream_take_bad='1' OR
+				                               ea_to_pc_datum_invalid='1')) OR
+				      (TG68_PC_brw='1' AND brdisp_bad='1') THEN   -- (a branch on a released displacement: KNOWN ISSUES 29)
+					soft_pc_dead <= '1';
+				END IF;
+				-- KNOWN ISSUES 29: the branch's displacement is garbage until the restart
+				IF brdisp_take='1' THEN
+					brdisp_bad <= '1';
+				ELSIF setopcode='1' THEN
+					brdisp_bad <= '0';
 				END IF;
 			END IF;
 		END IF;
@@ -1800,19 +3140,32 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 						rte_mmu_fix_long_index <= 0;
 					END IF;
 				ELSIF micro_state = rte5 AND rte_mmu_fix_capture_active = '1' THEN
-					CASE rte_mmu_fix_long_index IS
-						WHEN 0 =>
-							rte_mmu_fix_ssw <= data_read(15 downto 0);      -- SP+$0A after unwind starts at $08 longword
-						WHEN 3 =>
-							rte_mmu_fix_opcode <= data_read(15 downto 0);   -- SP+$14 low word
-						WHEN 9 =>
-							rte_mmu_fix_input_buffer <= data_read;           -- SP+$2C data input buffer
-						WHEN OTHERS =>
-							NULL;
-					END CASE;
-					IF rte_mmu_fix_long_index = 11 AND
-					   data_read(15 downto 12) /= RTE_030_FORMAT_B_VERSION THEN
-						rte_format_b_version_error <= '1';
+					-- BUG #460 FIX: only a really-acked (or DIB-substituted) pop may
+					-- update the decision words (same hardening as rte_format_word).
+					-- A parasitic fault-released beat leaves the word at its reset
+					-- value (zeros), which fails SAFE: SSW=0 arms neither the commit
+					-- nor the DIB substitution, and the parasitic fault dispatches
+					-- its own exception. Index bookkeeping stays ungated so the
+					-- unwind depth remains aligned with rot_cnt.
+					IF (beat_valid='1' AND bus_datum_dirty='0') OR dib_sub_hit='1' THEN
+						CASE rte_mmu_fix_long_index IS
+							WHEN 0 =>
+								rte_mmu_fix_ssw <= data_read(15 downto 0);      -- SP+$0A after unwind starts at $08 longword
+							WHEN 2 =>
+								rte_mmu_fix_faddr <= data_read;                  -- SP+$10 fault address
+							WHEN 3 =>
+								rte_mmu_fix_opcode <= data_read(15 downto 0);   -- SP+$14 low word
+							WHEN 9 =>
+								rte_mmu_fix_input_buffer <= data_read;           -- SP+$2C data input buffer
+							WHEN 10 =>
+								rte_rmc_skip_pc <= data_read;                    -- SP+$30 the next instruction (KNOWN ISSUES 48)
+							WHEN OTHERS =>
+								NULL;
+						END CASE;
+						IF rte_mmu_fix_long_index = 11 AND
+						   data_read(15 downto 12) /= RTE_030_FORMAT_B_VERSION THEN
+							rte_format_b_version_error <= '1';
+						END IF;
 					END IF;
 					IF rot_cnt = "000001" THEN
 						rte_mmu_fix_capture_active <= '0';
@@ -1856,17 +3209,23 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 						rte_fmt_a_long_index <= 0;
 					END IF;
 				ELSIF micro_state = rte5 AND rte_fmt_a_capture_active = '1' THEN
-					CASE rte_fmt_a_long_index IS
-						WHEN 0 =>
-							rte_fmt_a_state1 <= data_read(31 downto 16);
-							rte_fmt_a_ssw <= data_read(15 downto 0);
-						WHEN 2 =>
-							rte_fmt_a_fault_addr <= data_read;
-						WHEN 4 =>
-							rte_fmt_a_data_out <= data_read;
-						WHEN OTHERS =>
-							NULL;
-					END CASE;
+					-- BUG #460 FIX: same beat_valid hardening as the Format $B
+					-- captures above. Zeros fail safe: rte_fmt_a_replay_needed
+					-- requires state1(8) & ssw(8), so a garbage-released pop can
+					-- no longer aim a replay write with a junk SSW/fault address.
+					IF (beat_valid='1' AND bus_datum_dirty='0') OR dib_sub_hit='1' THEN
+						CASE rte_fmt_a_long_index IS
+							WHEN 0 =>
+								rte_fmt_a_state1 <= data_read(31 downto 16);
+								rte_fmt_a_ssw <= data_read(15 downto 0);
+							WHEN 2 =>
+								rte_fmt_a_fault_addr <= data_read;
+							WHEN 4 =>
+								rte_fmt_a_data_out <= data_read;
+							WHEN OTHERS =>
+								NULL;
+						END CASE;
+					END IF;
 					IF rot_cnt = "000001" THEN
 						rte_fmt_a_capture_active <= '0';
 					ELSE
@@ -1877,9 +3236,11 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 		END IF;
 	END PROCESS;
 
-	PROCESS (long_start, reg_QB, data_write_tmp, exec, data_read, data_write_mux, memmaskmux, bf_ext_out,
-			 data_write_muxin, memmask, oddout, addr,
-		 moves_bus_pending, moves_direction, moves_reg, addsub_q, opcode)
+	PROCESS (long_start, reg_QB, data_write_tmp, exec, data_read, beat_rem, bf_ext_out, addr,
+			 data_write_muxin, memmask,
+			 moves_bus_pending, moves_direction, moves_reg, addsub_q, opcode, memaddr_reg)
+		VARIABLE op_bytes : std_logic_vector(39 downto 0);
+		VARIABLE r0, r1, r2, r3 : std_logic_vector(7 downto 0);
 	BEGIN
 		-- MC68030 Bus Error Frame: data_write_muxin uses data_write_tmp (default path).
 		-- berr state data is loaded into data_write_tmp in the sequential process
@@ -1896,9 +3257,16 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 			-- longaktion first cycle (where addsub_b=2 instead of 4).
 			IF moves_bus_pending = '1' AND moves_direction = '1' AND
 			   (exec(postadd) = '1' OR exec(presub) = '1') AND
-			   moves_reg = ('1' & opcode(2 downto 0)) AND
-			   long_start = '0' THEN
-				data_write_muxin <= addsub_q;
+			   moves_reg = ('1' & opcode(2 downto 0)) THEN
+				-- KNOWN ISSUES 37: the long's first beat carried reg_QB, the OLD An (an aligned long whole, a
+				-- misaligned one its high word; the fault frame's DOB too) - PRM MOVES: the incremented/decremented An
+				IF long_start = '0' THEN
+					data_write_muxin <= addsub_q;
+				ELSIF exec(presub) = '1' THEN
+					data_write_muxin <= addr;                -- -(An): An-4 is the EA itself
+				ELSE
+					data_write_muxin <= memaddr_reg + 4;     -- (An)+: the EA's base An, +4
+				END IF;
 			ELSE
 				data_write_muxin <= reg_QB;
 			END IF;
@@ -1906,105 +3274,73 @@ PROCESS (clk, long_done, last_data_in, data_in, addr, long_start, memmaskmux, me
 			data_write_muxin <= data_write_tmp;
 		END IF;
 		
-		IF BitField=0 THEN
-			IF oddout=addr(0) THEN
-				data_write_mux <= "--------"&"--------"&data_write_muxin;
+		-- The operand as bytes, most significant first: the bit-field extension
+		-- byte, then the value; an operand of k bytes is the low k of the five,
+		-- and r0..r3 are the ones still to go, from 5-beat_rem (1.15 item 6).
+		-- The four lanes carry them as UM Table 7-5 says for SIZ (the bytes
+		-- remaining, at most four) and A1A0 - the same pattern for every port
+		-- width, since the processor cannot know the width before DSACK; a
+		-- 16-bit port takes lanes 0-1, an 8-bit port lane 0. The lanes the
+		-- table marks "output but never used" carry what it shows.
+		op_bytes := bf_ext_out & data_write_muxin;
+		CASE beat_rem IS
+			WHEN 5 => r0 := op_bytes(39 downto 32); r1 := op_bytes(31 downto 24); r2 := op_bytes(23 downto 16); r3 := op_bytes(15 downto 8);
+			WHEN 4 => r0 := op_bytes(31 downto 24); r1 := op_bytes(23 downto 16); r2 := op_bytes(15 downto 8);  r3 := op_bytes(7 downto 0);
+			WHEN 3 => r0 := op_bytes(23 downto 16); r1 := op_bytes(15 downto 8);  r2 := op_bytes(7 downto 0);   r3 := op_bytes(23 downto 16);
+			WHEN 2 => r0 := op_bytes(15 downto 8);  r1 := op_bytes(7 downto 0);   r2 := op_bytes(15 downto 8);  r3 := op_bytes(7 downto 0);
+			WHEN OTHERS => r0 := op_bytes(7 downto 0); r1 := r0; r2 := r0; r3 := r0;
+		END CASE;
+		IF beat_rem = 1 THEN
+			bus_out <= r0 & r0 & r0 & r0;						-- byte: OP3 on every lane
+		ELSIF beat_rem = 2 THEN
+			IF addr(0)='0' THEN
+				bus_out <= r0 & r1 & r0 & r1;					-- word, A0=0: OP2 OP3 OP2 OP3
 			ELSE
-				data_write_mux <= "--------"&data_write_muxin&"--------";
+				bus_out <= r0 & r0 & r1 & r0;					-- word, A0=1: OP2 OP2 OP3 OP2
 			END IF;
 		ELSE
-			IF oddout=addr(0) THEN
-				data_write_mux <= "--------"&bf_ext_out&data_write_muxin;
-			ELSE
-				data_write_mux <= bf_ext_out&data_write_muxin&"--------";
-			END IF;
-		END IF;
-		
-		IF memmaskmux(1)='0' THEN
-			data_write <= data_write_mux(47 downto 32);
-		ELSIF memmaskmux(3)='0' THEN	
-			data_write <= data_write_mux(31 downto 16);
-		ELSE
--- a single byte shows up on both bus halfs
-			IF memmaskmux(5 downto 4) = "10" THEN
-				data_write <= data_write_mux(7 downto 0) & data_write_mux(7 downto 0);
-			ELSIF memmaskmux(5 downto 4) = "01" THEN
-				data_write <= data_write_mux(15 downto 8) & data_write_mux(15 downto 8);
-			ELSE
-				data_write <= data_write_mux(15 downto 0);
-			END IF;
+			CASE addr(1 downto 0) IS							-- three bytes and a long share a shape
+				WHEN "00" => bus_out <= r0 & r1 & r2 & r3;		-- OP0 OP1 OP2 OP3 / OP1 OP2 OP3 OP0*
+				WHEN "01" => bus_out <= r0 & r0 & r1 & r2;		-- OP0 OP0 OP1 OP2 / OP1 OP1 OP2 OP3
+				WHEN "10" => bus_out <= r0 & r1 & r0 & r1;		-- OP0 OP1 OP0 OP1 / OP1 OP2 OP1 OP2
+				WHEN OTHERS => bus_out <= r0 & r0 & r1 & r0;	-- OP0 OP0 OP1* OP0 / OP1 OP1 OP2* OP1
+			END CASE;
 		END IF;
 		IF exec(mem_byte)='1' THEN	--movep
-			data_write <= data_write_tmp(15 downto 8) & data_write_tmp(15 downto 8);
+			bus_out <= data_write_tmp(15 downto 8) & data_write_tmp(15 downto 8) & data_write_tmp(15 downto 8) & data_write_tmp(15 downto 8);
 		END IF;
 	END PROCESS;
 	
 -----------------------------------------------------------------------------
 -- Registerfile
 -----------------------------------------------------------------------------
-PROCESS (clk, regfile, RDindex_A, RDindex_B, exec, rte_mmu_fix_commit, rte_mmu_fix_dest, rte_mmu_fix_size, rte_mmu_fix_input_buffer, rte_mmu_fix_opcode)
+PROCESS (clk, regfile, RDindex_A, RDindex_B, exec, rte_mmu_fix_commit, rte_mmu_fix_dest, rte_mmu_fix_size, rte_mmu_fix_input_buffer, rte_mmu_fix_opcode, mmu_restart_restore_now)
+	variable v_regfile : regfile_t;
+	variable v_hold_a7 : std_logic_vector(31 downto 0);
 	BEGIN
 		reg_QA <= regfile(RDindex_A);
 		reg_QB <= regfile(RDindex_B);
 		IF rising_edge(clk) THEN
 		    IF clkena_lw='1' THEN
+					v_regfile := regfile;
 					rf_source_addrd <= rf_source_addr;
 					WR_AReg <= rf_dest_addr(3);
 					RDindex_A <= conv_integer(rf_dest_addr(3 downto 0));
 					RDindex_B <= conv_integer(rf_source_addr(3 downto 0));
 					IF Wwrena='1' THEN
-						regfile(RDindex_A) <= regin;
+						v_regfile(RDindex_A) := regin;
 					END IF;
-				-- BUG #323 FIX: Direct MOVES mem->CPU register write.
-				-- Writes data_read directly to the destination register during the
-				-- bus read cycle (state="10"), bypassing the exec pipeline entirely.
-				-- This avoids the deferred writeback at state="00" which conflicted
-				-- with the next instruction's decode (set signals overriding MOVEA etc).
-				-- data_read is the 32-bit assembled bus value (handles long/word/byte).
-				-- For longword, clkena_lw='1' only on the second word, so data_read
-				-- contains the full 32-bit value at that point.
-				-- BUG #327 FIX: Sign-extend byte/word writes to address registers.
-				-- MC68030 spec: MOVES to An with byte/word size must sign-extend
-				-- to 32 bits, same as MOVEA.W/MOVEA.B behavior.
-				-- moves_reg(3)='1' means address register (A0-A7).
-				IF moves_writeback_pending = '1' AND state = "10" THEN
-					CASE exe_datatype IS
-						WHEN "00" =>  -- Byte
-							IF moves_reg(3) = '1' THEN  -- An: sign-extend byte to 32 bits
-								regfile(conv_integer(moves_reg)) <= (31 downto 8 => data_read(7)) & data_read(7 downto 0);
-							ELSE  -- Dn: write only bits 7:0
-								regfile(conv_integer(moves_reg))(7 downto 0) <= data_read(7 downto 0);
-							END IF;
-						WHEN "01" =>  -- Word
-							IF moves_reg(3) = '1' THEN  -- An: sign-extend word to 32 bits
-								regfile(conv_integer(moves_reg)) <= (31 downto 16 => data_read(15)) & data_read(15 downto 0);
-							ELSE  -- Dn: write only bits 15:0
-								regfile(conv_integer(moves_reg))(15 downto 0) <= data_read(15 downto 0);
-							END IF;
-						WHEN OTHERS =>  -- Long: write full 32 bits
-							regfile(conv_integer(moves_reg)) <= data_read;
-					END CASE;
-				END IF;
-				IF rte_mmu_fix_commit = '1' THEN
-					IF rte_mmu_fix_opcode(8 downto 6) = "001" THEN
-						-- MOVEA to An: always 32-bit write, sign-extend for word
-						IF rte_mmu_fix_size = "01" THEN  -- MOVEA.W: sign-extend 16->32
-							regfile(conv_integer('1' & rte_mmu_fix_dest)) <= (31 downto 16 => rte_mmu_fix_input_buffer(15)) & rte_mmu_fix_input_buffer(15 downto 0);
-						ELSE  -- MOVEA.L
-							regfile(conv_integer('1' & rte_mmu_fix_dest)) <= rte_mmu_fix_input_buffer;
-						END IF;
-					ELSE
-						-- MOVE to Dn: size-dependent partial write
-						CASE rte_mmu_fix_size IS
-							WHEN "00" =>  -- Byte
-								regfile(conv_integer('0' & rte_mmu_fix_dest))(7 downto 0) <= rte_mmu_fix_input_buffer(7 downto 0);
-							WHEN "01" =>  -- Word
-								regfile(conv_integer('0' & rte_mmu_fix_dest))(15 downto 0) <= rte_mmu_fix_input_buffer(15 downto 0);
-							WHEN OTHERS =>  -- Long
-								regfile(conv_integer('0' & rte_mmu_fix_dest)) <= rte_mmu_fix_input_buffer;
-						END CASE;
+					-- the second port: the coprocessor interface, MOVES's load
+					-- or RTE's completed read (rf2_*, below)
+					IF rf2_be(0) = '1' THEN
+						v_regfile(conv_integer(rf2_n))(7 downto 0) := rf2_d(7 downto 0);
 					END IF;
-				END IF;
+					IF rf2_be(1) = '1' THEN
+						v_regfile(conv_integer(rf2_n))(15 downto 8) := rf2_d(15 downto 8);
+					END IF;
+					IF rf2_be(2) = '1' THEN
+						v_regfile(conv_integer(rf2_n))(31 downto 16) := rf2_d(31 downto 16);
+					END IF;
 				-- MC68030: M-bit swap for MOVE to SR / ANDI to SR / ORI to SR / EORI to SR.
 				-- exec(to_SR) fires exactly once per instruction; SRin is the new SR value.
 				-- When M bit changes while staying in supervisor mode, swap A7 between
@@ -2015,9 +3351,19 @@ PROCESS (clk, regfile, RDindex_A, RDindex_B, exec, rte_mmu_fix_commit, rte_mmu_f
 				-- deferred swap in rte4/rte5 via set(from_MSP)/set(from_ISP).
 				IF cpu(1)='1' AND preSVmode='1' AND exec(to_SR)='1' AND SRin(5)='1' AND SRin(4) /= FlagsSR(4) THEN
 					IF SRin(4) = '1' THEN
-						regfile(15) <= MSP;  -- M 0->1: load MSP into A7
+						v_regfile(15) := MSP;  -- M 0->1: load MSP into A7
 					ELSE
-						regfile(15) <= ISP;  -- M 1->0: load ISP into A7
+						v_regfile(15) := ISP;  -- M 1->0: load ISP into A7
+					END IF;
+				END IF;
+				-- STOP #imm companion A7 load (set_stop path): new M = data_read(12),
+				-- gated on staying supervisor (new S = data_read(13) = '1'). Companion
+				-- shadow-save in the movec/stack process and a7_is_msp update above.
+				IF cpu(1)='1' AND preSVmode='1' AND set_stop='1' AND data_read(13)='1' AND data_read(12) /= FlagsSR(4) THEN
+					IF data_read(12) = '1' THEN
+						v_regfile(15) := MSP;  -- M 0->1: load MSP into A7
+					ELSE
+						v_regfile(15) := ISP;  -- M 1->0: load ISP into A7
 					END IF;
 				END IF;
 				-- MC68020/030: MOVEC Dn,MSP/ISP must update A7 when writing the ACTIVE
@@ -2028,20 +3374,122 @@ PROCESS (clk, regfile, RDindex_A, RDindex_B, exec, rte_mmu_fix_commit, rte_mmu_f
 				--   ISP active (a7_is_msp='0'): MOVEC Dn,$804 updates A7
 				IF exec(movec_wr)='1' AND FlagsSR(5)='1' THEN
 					IF movec_regsel=X"803" AND a7_is_msp='1' THEN
-						regfile(15) <= reg_QA;
+						v_regfile(15) := reg_QA;
 					ELSIF movec_regsel=X"804" AND a7_is_msp='0' THEN
-						regfile(15) <= reg_QA;
+						v_regfile(15) := reg_QA;
 					END IF;
 				END IF;
 				-- WinUAE leaves A7 unchanged when RTE finds an invalid frame
 				-- format. The candidate SR/PC/format words are probed, but the
 				-- frame is not consumed; vector 14 stacks below the original A7.
 				IF trap_format_error='1' THEN
-					regfile(15) <= rte_saved_a7;
+					v_regfile(15) := rte_saved_a7;
 				END IF;
+
+				IF mmu_restart_restore_now='1' THEN
+					-- Dispatch edge: full rollback (incl. A7 - undoes the faulted
+					-- instruction's own -(SP)/(SP)+ side effects; changeMode has not
+					-- swapped stacks yet).  HOLD edge (mmu_restart_restore='1', one
+					-- cycle later): A7 EXEMPT - the changeMode user->supervisor A7
+					-- swap and/or the first frame push land on this edge, and
+					-- re-applying the shadow A7 here made the kernel stack the fault
+					-- frame on the USER stack (hardware: supervisor dispatch with
+					-- A7=$1DFFF97C -> fault during stacking -> double-fault halt).
+					v_hold_a7 := v_regfile(15);
+					v_regfile := regfile_shadow;
+					IF mmu_restart_restore='1' THEN
+						-- A7-exempt hold edge - but NOT for a straggler (SP)+/-(SP)
+						-- writeback of the faulted instruction landing here: keeping
+						-- it advances A7 past the rolled-back transfer, and the
+						-- restarted MOVEM.L (SP)+ reloads from beyond the saved
+						-- block. On a demand-zero stack page that loads ZEROS into
+						-- the whole callee-saved set (hardware 2026-07-25: NetBSD
+						-- init wiped D2-D7/A2-A5 inside vsnprintf after preemption
+						-- PFLUSHA, then livelocked on the a2=0 dereference; sim
+						-- repro tb_mmu_movem_atc_restore T36). The changeMode
+						-- swap / frame pushes this exemption protects never carry
+						-- postadd/presub.
+						-- The MOVEM base writeback arrives via save_memaddr, the
+						-- plain (An)+/-(An) forms via postadd/presub; none of the
+						-- exempt changeMode/frame-push A7 updates carry any of
+						-- these flags.
+						-- (MacX on the IIcx, 2026-10-19, the branch trace: nor for the
+						-- faulted instruction's own late register write of A7 - startmac's
+						-- ADDA.W #$C,A7 with its immediate on the faulting page wrote
+						-- A7 + the re-read opcode on this edge, the exemption kept it,
+						-- the changeMode swap saved it as USP and the RTS three
+						-- instructions later popped garbage; isweep 197/198/200/203)
+						-- Registered terms only: Wwrena carries the decoder's combinational
+						-- Regwrena_now (DBcc's Dn, never A7) - a deep path into A7's mux
+						-- that the IIcx's router could not close (2026-10-19)
+						IF exec(postadd)='0' AND exec(presub)='0' AND
+						   exec(save_memaddr)='0' AND
+						   NOT (exec(Regwrena)='1' AND RDindex_A=15 AND exec(changeMode)='0') THEN
+							v_regfile(15) := v_hold_a7;
+						END IF;
+					END IF;
+				END IF;
+				IF decodeOPC='1' THEN
+					regfile_shadow <= v_regfile;
+				END IF;
+				regfile <= v_regfile;
 			END IF;
 		END IF;
 	END PROCESS;
+
+-----------------------------------------------------------------------------
+-- The register file's second write port
+-----------------------------------------------------------------------------
+	-- Three writers bypass the exec pipeline.  They share one port, so each
+	-- register bit chooses between two values and not four: a coprocessor
+	-- state writes for its own instruction, MOVES's load ends before the next
+	-- one decodes, and RTE's commit happens in rte5.
+	PROCESS (cp_reg_be, cp_reg_n, cp_reg_d, rd_ext, moves_writeback_pending, state, exe_datatype, moves_reg,
+	         rte_mmu_fix_commit, rte_mmu_fix_is_tst, rte_mmu_fix_opcode, rte_mmu_fix_dest, rte_mmu_fix_size, rte_mmu_fix_input_buffer)
+		VARIABLE an : std_logic;
+	BEGIN
+		rf2_be <= cp_reg_be;
+		rf2_n  <= cp_reg_n;
+		rf2_d  <= cp_reg_d;
+		an := '0';
+		IF moves_writeback_pending = '1' AND state = "10" THEN
+			-- BUG #323 FIX: MOVES writes data_read during the bus read itself
+			-- (state="10"): a deferred writeback at state="00" conflicted with
+			-- the next instruction's decode.  clkena_lw='1' only on the last
+			-- beat, so data_read is whole.
+			-- BUG #327 FIX: a byte or word to An is sign-extended.
+			rf2_be <= load_lanes(exe_datatype, moves_reg(3));
+			rf2_n  <= moves_reg;
+			rf2_d  <= rd_ext;
+		ELSIF rte_mmu_fix_commit = '1' THEN
+			-- BUG #448 FIX: TST has no register destination - its commit is
+			-- the CCR update (rte_mmu_fix_ccr_update) plus the PC skip only.
+			-- MOVEA (mode 001) writes An, MOVE the size's bytes of Dn.
+			IF rte_mmu_fix_opcode(8 downto 6) = "001" THEN
+				an := '1';
+			END IF;
+			IF rte_mmu_fix_is_tst = '0' THEN
+				rf2_be <= load_lanes(rte_mmu_fix_size, an);
+			ELSE
+				rf2_be <= "000";
+			END IF;
+			rf2_n  <= an & rte_mmu_fix_dest;
+			rf2_d  <= load_ext(rte_mmu_fix_size, rte_mmu_fix_input_buffer);
+		END IF;
+	END PROCESS;
+	-- synthesis translate_off
+	PROCESS (clk)
+	BEGIN
+		IF rising_edge(clk) AND clkena_lw = '1' AND nReset = '1' THEN
+			ASSERT cp_reg_be = "000" OR NOT ((moves_writeback_pending = '1' AND state = "10") OR rte_mmu_fix_commit = '1')
+				REPORT "register file: two writers on the second port" SEVERITY failure;
+			ASSERT NOT (moves_writeback_pending = '1' AND state = "10" AND rte_mmu_fix_commit = '1')
+				REPORT "register file: MOVES and RTE on the second port" SEVERITY failure;
+			ASSERT NOT (Wwrena = '1' AND cp_reg_be /= "000" AND cp_reg_be /= "111" AND conv_integer(cp_reg_n) = RDindex_A)
+				REPORT "register file: a late write under a partial coprocessor write" SEVERITY failure;
+		END IF;
+	END PROCESS;
+	-- synthesis translate_on
 
 -----------------------------------------------------------------------------
 -- Write Reg
@@ -2168,7 +3616,7 @@ PROCESS (OP1in, reg_QA, Regwrena_now, Bwrena, Lwrena, exe_datatype, WR_AReg, mov
 			rf_dest_addr <= '0'&last_data_read(2 downto 0);
 		ELSIF dest_2ndLbits='1' THEN
 			rf_dest_addr <= '0'&sndOPC(2 downto 0);
-			ELSIF micro_state = pmove_dn_lo OR next_micro_state = pmove_dn_lo THEN
+			ELSIF micro_state = pmove_dn_lo OR next_micro_state_c = pmove_dn_lo THEN
 			-- BUG #59 FIX: PMOVE checks must come BEFORE dest_hbits!
 			-- PMOVE 64-bit: LOW word goes to Dn+1 (increment register number)
 			-- BUG #376 FIX: Also check next_micro_state = pmove_dn_lo to set
@@ -2453,15 +3901,39 @@ PROCESS (clk)
 				--   5. micro_state=trap0, useStackframe2=1 -> $2xxx fmt/vec   (role B)
 				--   6. micro_state=trap0 (else)            -> $0xxx fmt/vec   (role B)
 				--   7. micro_state=int3                    -> $1xxx fmt/vec   (role B, Fmt$1 throwaway)
-				IF writePC='1' THEN
+				IF (cp_cir_next='1' OR cp_mem_next='1') AND setstate="11" THEN
+					-- A write to a coprocessor interface register, or of an
+					-- operand's part to memory (7d).
+					data_write_tmp <= cp_wdata;
+				ELSIF writePC='1' THEN
 					-- Priority 1: explicit PC push (trap0/1 68000-style, int4 Fmt$1 PC,
 					-- JSR/BSR target, DIV0 return PC, etc.)
-					data_write_tmp <= TG68_PC;
+					-- Interrupt/trace frames: the LIVE TG68_PC is unreliable at
+					-- the push beat (boundary fault/squash interleave clears or
+					-- advances it - hardware stacked PC-lo=0 at $0BB15FA8,
+					-- frozen capture beacon 0008); push the boundary resume PC
+					-- LATCHED at setinterrupt from registered sources instead.
+					-- JSR/BSR/DIV0 keep the live value (their PC is stable).
+					-- An interrupt inside a coprocessor dialog (7d B3): frame
+					-- $9's scanPC, or cpSAVE's operation word for its frame $0.
+					IF cp_f9='1' THEN
+						data_write_tmp <= cp_scanpc;
+					ELSIF cp_trap_pc='1' AND trap_interrupt='1' THEN
+						data_write_tmp <= opcode_pc;
+					ELSIF trap_interrupt='1' OR trap_trace='1' THEN
+						data_write_tmp <= trap_pc_latched;
+					ELSE
+						data_write_tmp <= TG68_PC;
+					END IF;
 				ELSIF micro_state=trap00 THEN
 					-- Priority 2: Format $2 instruction address longword must come from
 					-- exe_pc. Keep this branch BEFORE exec(writePC_add), otherwise a stale
 					-- writePC_add can overwrite trap00 with TG68_PC_add.
-					data_write_tmp <= exe_pc; --TH
+					IF rmc_trace_v = '1' AND trap_trace = '1' THEN
+						data_write_tmp <= rmc_trace_ia;   -- (KNOWN ISSUES 50)
+					ELSE
+						data_write_tmp <= exe_pc; --TH
+					END IF;
 					useStackframe2 <= '1';
 					-- BUG #443 FIX: Gate with trap_trace='0'. During stacked trace frames,
 					-- set(trap_chk)/trap_trap/trap_trapv are combinationally active from the
@@ -2478,20 +3950,51 @@ PROCESS (clk)
 					-- extension-word fetch or handler/RTE sequencing by the time the
 					-- frame PC longword is written. RTE Format Error (vector $38)
 					-- stacks the RTE instruction PC.
-					IF trap_vector(9 downto 0) = "00" & X"10" OR
+					IF cp_f9 = '1' THEN
+						-- frame $9: scanPC (B3)
+						data_write_tmp <= cp_scanpc;
+					ELSIF cp_trap2 = '1' THEN
+						-- cpTRAPcc's frame $2: the next instruction (B3)
+						data_write_tmp <= cp_npc;
+					ELSIF trap_vector(9 downto 0) = "00" & X"10" OR
 					   trap_vector(9 downto 0) = "00" & X"20" OR
 					   trap_vector(9 downto 0) = "00" & X"28" OR
-					   trap_vector(9 downto 0) = "00" & X"2C" THEN
+					   trap_vector(9 downto 0) = "00" & X"2C" OR
+					   cp_trap_pc = '1' THEN
+						-- (a coprocessor's take pre-instruction: the operation word, 7d)
 						data_write_tmp <= opcode_pc;
 					ELSIF trap_vector(9 downto 0) = "00" & X"38" THEN
 						data_write_tmp <= exe_pc;
+					ELSIF trap_interrupt='1' OR trap_trace='1' THEN
+						-- Boundary dispatches (interrupt/trace): the resume PC
+						-- is the boundary value, LATCHED at the dispatch
+						-- decision. The live adder read at this push beat can
+						-- be ZERO on hardware (wait states shift the beat past
+						-- the boundary; PC_dataa/PC_datab move on) - the
+						-- interrupt frame then stacks PC=0 and its RTE resumes
+						-- at 0 (NetBSD exec-return death spiral; frozen
+						-- slot-watch capture, beacon 0006).
+						data_write_tmp <= trap_pc_latched;
 					ELSE
+						-- Group-2 (TRAP #n, CHK, DIV0...): the +2 resume
+						-- adjustment (writePCnext) only materializes in the
+						-- adder DURING the push sequence - keep the live value
+						-- (a dispatch-time latch here re-executes the TRAP
+						-- forever: T7 regression).
 						data_write_tmp <= TG68_PC_add;
 					END IF;
+				ELSIF micro_state = cp9a THEN
+					data_write_tmp <= cp_tea;                                -- frame $9 +$10: tempEA (B3)
+				ELSIF micro_state = cp9b THEN
+					data_write_tmp <= fline_brief_latch & fline_opcode_latch;  -- +$0C: internal register, operation word
+				ELSIF micro_state = cp9c THEN
+					data_write_tmp <= opcode_pc;                             -- +$08: the instruction's address
 				ELSIF micro_state = trap0 THEN
 					-- Priorities 5 & 6: Format $0/$2 format-and-vector word (16 bits only).
 					-- Only active for 010+; on 68000, writePC is asserted in trap0 instead.
-					IF useStackframe2='1' THEN
+					IF cp_f9='1' THEN
+						data_write_tmp(15 downto 0) <= "1001" & trap_vector(11 downto 0);   -- frame $9 (B3)
+					ELSIF useStackframe2='1' THEN
 						-- Format $2 (6-word frame)
 						data_write_tmp(15 downto 0) <= "0010" & trap_vector(11 downto 0); --TH
 					ELSE
@@ -2511,6 +4014,30 @@ PROCESS (clk)
 				-- By the time the bus write happens, micro_state has already moved to the
 				-- next berr state. Loading data_write_tmp here (sequential) captures the
 				-- correct data because sequential reads see the OLD micro_state value.
+					ELSIF micro_state = berr_fill AND cp_bfr = '1' AND
+					      rot_cnt /= "000010" AND rot_cnt /= "000100" AND rot_cnt /= "000110" THEN
+						-- A coprocessor dialog's long frame (7d B5c): its state in
+						-- the internal words - $20 the instruction's address, $28
+						-- the extension words, $30 the primitive, count and flags,
+						-- $38 the marker and the faulted beat, $3C its write data,
+						-- $40 cp_ea, $44 cp_data, $48 cp_anew, $4C cp_mmbase, $50
+						-- the context's two words, $54 scanPC, $58 0; the stage B
+						-- address, data input buffer and version stay the kernel's
+						CASE rot_cnt IS
+							WHEN "000001" => data_write_tmp <= opcode_pc;
+							WHEN "000011" => data_write_tmp <= cp_w & cp_wh;
+							WHEN "000101" => data_write_tmp <= cp_prim & cp_len & cp_mm & cp_half & cp_pcdone & cp_cof & cp_mmcnt;
+							WHEN "000111" => data_write_tmp <= "1100" & "000" & cp_bk_st & cp_bk_ss & cp_bk_dt & cp_bk_cir & cp_bk_mem &
+							                                   cp_bk_off & "000000000";
+							WHEN "001000" => data_write_tmp <= cp_bk_wd;
+							WHEN "001001" => data_write_tmp <= cp_ea;
+							WHEN "001010" => data_write_tmp <= cp_data;
+							WHEN "001011" => data_write_tmp <= cp_anew;
+							WHEN "001100" => data_write_tmp <= cp_mmbase;
+							WHEN "001101" => data_write_tmp <= fline_brief_latch & fline_opcode_latch;
+							WHEN "001110" => data_write_tmp <= cp_scanpc;
+							WHEN OTHERS   => data_write_tmp <= (others => '0');
+						END CASE;
 					ELSIF micro_state = berr_fill THEN
 						-- Format $B extra fields (offsets $58-$20). 68030 MMU
 						-- handlers use the stage-B address at $24 to re-run PTEST
@@ -2521,9 +4048,15 @@ PROCESS (clk)
 								data_write_tmp <= berr_fault_addr;
 							WHEN "000010" =>  -- $24: stage B address
 								data_write_tmp <= berr_fault_addr;
+							WHEN "000101" =>  -- $30: the next instruction's address (KNOWN ISSUES 48)
+								data_write_tmp <= berr_skip_pc;
 							WHEN OTHERS =>
 								data_write_tmp <= (others => '0');
 						END CASE;
+				ELSIF micro_state = berr1 AND cp_bfr = '1' THEN
+					data_write_tmp <= cp_tea;                               -- a dialog's frame (B5c): $1C tempEA
+				ELSIF micro_state = berr3 AND cp_bfr = '1' THEN
+					data_write_tmp <= cp_pcbase;                            -- ... $14 the PC-relative base
 				ELSIF micro_state = berr1 THEN
 					-- MC68030 Format $A frame offset $1C: Internal registers (pipeline
 					-- prefetch validity/position on real 68030). TG68K doesn't track
@@ -2545,7 +4078,11 @@ PROCESS (clk)
 					-- 68030 last-write short bus fault, so preserve LASTWRITE for RTE.
 					-- $0A: SSW Special Status Word (FC/RW/SIZE/DF/FB/RB).
 					IF berr_long_frame='0' THEN
-						data_write_tmp <= x"0100" & berr_ssw;
+						IF berr_trace_due = '1' THEN
+							data_write_tmp <= x"01" & '1' & berr_trace_dlen(6 downto 0) & berr_ssw;   -- (KNOWN ISSUES 53)
+						ELSE
+							data_write_tmp <= x"0100" & berr_ssw;
+						END IF;
 					ELSE
 						data_write_tmp <= x"0000" & berr_ssw;
 					END IF;
@@ -2570,7 +4107,7 @@ PROCESS (clk)
 				ELSIF exec(hold_dwr)='1' AND NOT (clkena_lw='1' AND micro_state=pmove_mmu_to_mem_lo) THEN
 					data_write_tmp <= data_write_tmp;
 				ELSIF micro_state=pmove_mmu_to_mem_hi OR micro_state=pmove_mmu_to_mem_lo
-				      OR next_micro_state=pmove_mmu_to_mem_hi OR next_micro_state=pmove_mmu_to_mem_lo THEN
+				      OR next_micro_state_c=pmove_mmu_to_mem_hi OR next_micro_state_c=pmove_mmu_to_mem_lo THEN
 					-- MMU->memory: source data from PMMU register readback (ORIGINAL LOGIC)
 					data_write_tmp <= pmmu_reg_rdat;
 				ELSIF exec(exg)='1' THEN
@@ -2602,6 +4139,565 @@ PROCESS (clk)
 		END IF;	
 	END PROCESS;
 	
+-----------------------------------------------------------------------------
+-- the coprocessor interface's operand helpers (7d B2)
+-----------------------------------------------------------------------------
+	cp_an    <= regfile(conv_integer('1' & fline_opcode_latch(2 downto 0)));
+	-- One register read serves every state that takes a whole register outside
+	-- the ALU's two ports: single-register transfers, direct operands, cpDBcc's
+	-- counter, the index of a coprocessor EA (cp_xn) and, in every other state,
+	-- PMOVE's source.  No two of them share a state.  Each read is 512 wires
+	-- into a 16:1 mux, and the router runs out of wires here first.
+	WITH micro_state SELECT cp_read_addr <=
+		cp_prim(3 downto 0)            WHEN cp_dsp,
+		fline_opcode_latch(3 downto 0) WHEN cp_eat,
+		'0' & fline_opcode_latch(2 downto 0) WHEN cp_db,
+		cp_w(15 downto 12)             WHEN cp_ea1 | cp_fmi,
+		pmove_read_addr                WHEN OTHERS;
+	cp_read_data <= regfile(conv_integer(cp_read_addr));
+	cp_part  <= "100" WHEN cp_len(7 downto 2) /= "000000" ELSE cp_len(2 downto 0);
+	cp_psize <= "10" WHEN cp_len(7 downto 2) /= "000000" ELSE
+	            "01" WHEN cp_len(1) = '1' ELSE "00";
+	cp_psize0 <= "10" WHEN cp_prim(7 downto 2) /= "000000" ELSE
+	             "01" WHEN cp_prim(1) = '1' ELSE "00";
+	-- B4: cpSAVE (100) and cpRESTORE (101); a save moves the frame to
+	-- memory, a restore from it, whatever the format word's bits
+	cp_ss    <= '1' WHEN fline_opcode_latch(8 downto 7) = "10" ELSE '0';
+	-- B3: the points of a dialog where the MPU services pending interrupts
+	-- (UM 10.5.2.6): a null primitive with CA = 1 and IA = 1, its PC request
+	-- served, or with CA = 0 and IA = 1 while a traced cpGEN reads on (B5) -
+	-- frame $9 - and cpSAVE's not-ready format word (frame $0); the same
+	-- pending test as at an instruction boundary
+	-- B5: trace on instruction execution pending (T1 when the instruction
+	-- began) in a general instruction: a null with CA = 0 and PF = 0 is read
+	-- past, the coprocessor still busy with it (UM 10.5.2.5)
+	cp_twait <= '1' WHEN make_trace = '1' AND fline_opcode_latch(8 downto 6) = "000" AND
+	                     cp_prim(15) = '0' AND cp_prim(1) = '0' ELSE '0';
+	cp_irq_take <= '1' WHEN (FlagsSR(2 downto 0) < IPL_nr OR IPL_nr = "111") AND
+	                        ((micro_state = cp_dsp AND (cp_prim(15) = '1' OR cp_twait = '1') AND
+	                          cp_prim(13 downto 8) = "001001" AND
+	                          NOT (cp_prim(14) = '1' AND cp_pcdone = '0')) OR
+	                         (micro_state = cp_fmt AND fline_opcode_latch(8 downto 6) = "100" AND
+	                          cp_prim(15 downto 8) = x"01")) ELSE '0';
+	-- B5: a bus error on the initiating access is the F-line's (the state
+	-- after it takes it), acknowledged to the wrapper with clr_berr; the
+	-- kernel's bus error processing never sees it
+	cp_nocp <= '1' WHEN cp_init = '1' AND berr = '1' ELSE '0';
+	berr_k  <= '0' WHEN cp_init = '1' ELSE berr;
+	-- B5c: any other beat of a dialog ending in a bus error stops it there -
+	-- an external one, or a page fault (pmmu_fault releasing the beat, no
+	-- berr; the condition make_berr and the boundary's live dispatch take)
+	cp_pmmu_f <= '1' WHEN pmmu_tc_en = '1' AND pmmu_fault = '1' AND dib_sub_hit = '0' AND
+	                      ((berr_exception_active = '0' AND pmmu_fault_dispatched = '0') OR pmmu_fault_was_cleared = '1') AND
+	                      trap_berr = '0' AND trap_mmu_berr = '0' ELSE '0';
+	cp_bf_now <= '1' WHEN cp_st_enc(micro_state) /= "00000" AND cp_init = '0' AND
+	                      (berr_k = '1' OR cp_pmmu_f = '1') AND
+	                      fline_context_valid = '1' AND fline_is_fpu = '1' ELSE '0';
+	-- ... and then no state but cp_bf follows.  The override sits here, not
+	-- in the next-state process, so what only asks whether the next state is
+	-- a PMOVE state (pmmu_reg_sel_int and its kin) reads next_micro_state_c
+	-- and does not wait on the PMMU's fault compare (compile 23: -1.15 ns
+	-- through pmmu_reg_sel_int into the ALU).  The same answer: cp_bf_now
+	-- needs a coprocessor state, from which no PMOVE state follows.
+	next_micro_state <= cp_bf WHEN cp_bf_now = '1' ELSE next_micro_state_c;
+	-- synthesis translate_off
+	PROCESS (clk)
+	BEGIN
+		IF rising_edge(clk) THEN
+			ASSERT NOT (cp_bf_now = '1' AND
+			            (next_micro_state_c = pmove_mmu_to_mem_hi OR next_micro_state_c = pmove_mmu_to_mem_lo OR
+			             next_micro_state_c = pmove_mem_to_mmu_hi OR next_micro_state_c = pmove_mem_to_mmu_lo OR
+			             next_micro_state_c = pmove_dn_lo))
+				REPORT "SIMERR a coprocessor dialog's fault with a PMOVE state next" SEVERITY error;
+		END IF;
+	END PROCESS;
+	-- synthesis translate_on
+	-- B3: cpScc is 001 with any EA but An (cpDBcc) and #/opmode 2-4 (cpTRAPcc)
+	cp_scc   <= '1' WHEN fline_opcode_latch(8 downto 6) = "001" AND fline_opcode_latch(5 downto 3) /= "001" AND
+	                     NOT (fline_opcode_latch(5 downto 3) = "111" AND fline_opcode_latch(2 downto 1) /= "00") ELSE '0';
+	cp_frcp  <= NOT fline_opcode_latch(6) WHEN cp_ss = '1' ELSE cp_prim(13);
+	-- the format word whose length counts the frame - the save CIR's, or
+	-- the copy a restore read from memory (UM Fig. 10-18 note 2) - is
+	-- valid ($10-$FF) with a length not a multiple of four (10.2.3.2.4)
+	cp_badlen <= '1' WHEN (fline_opcode_latch(6) = '0' AND cp_prim(15 downto 12) /= "0000" AND
+	                       cp_prim(1 downto 0) /= "00") OR
+	                      (fline_opcode_latch(6) = '1' AND cp_data(31 downto 28) /= "0000" AND
+	                       cp_data(17 downto 16) /= "00") ELSE '0';
+
+	-- the full extension format's base register (UM 2.2): suppressed (BS),
+	-- An, or for (bd,PC,Xn) the extension word's address
+	cp_fbase <= (OTHERS => '0') WHEN cp_w(7) = '1' ELSE
+	            cp_an WHEN fline_opcode_latch(5 downto 3) = "110" ELSE
+	            cp_pcbase;
+	-- a brief extension word's index: Xn.W sign-extended or Xn.L, scaled;
+	-- valid in cp_ea1 and cp_fmi, where cp_read_addr picks Xn
+	PROCESS (cp_w, cp_read_data)
+		VARIABLE x : std_logic_vector(31 downto 0);
+	BEGIN
+		x := cp_read_data;
+		IF cp_w(11) = '0' THEN
+			x(31 downto 16) := (OTHERS => x(15));
+		END IF;
+		CASE cp_w(10 downto 9) IS
+			WHEN "01"   => x := x(30 downto 0) & '0';
+			WHEN "10"   => x := x(29 downto 0) & "00";
+			WHEN "11"   => x := x(28 downto 0) & "000";
+			WHEN OTHERS => NULL;
+		END CASE;
+		cp_xn <= x;
+	END PROCESS;
+
+	-- the EA against the primitive's valid class (5.7, Table 10-4) and, for
+	-- transfer multiple, 5.14's rule; the protocol violations 5.7 P1-P4
+	-- and 5.14's odd length
+	PROCESS (fline_opcode_latch, cp_prim)
+		VARIABLE m, r : std_logic_vector(2 downto 0);
+		VARIABLE dn, an, mem, ctl, alt, dat, val, imm, ok, pv : boolean;
+		VARIABLE len : std_logic_vector(7 downto 0);
+	BEGIN
+		m := fline_opcode_latch(5 downto 3);
+		r := fline_opcode_latch(2 downto 0);
+		len := cp_prim(7 downto 0);
+		dn  := m = "000";
+		an  := m = "001";
+		val := m /= "111" OR r(2) = '0' OR r(1 downto 0) = "00";
+		imm := m = "111" AND r = "100";
+		mem := (m /= "000" AND m /= "001" AND m /= "111") OR (m = "111" AND val);
+		ctl := m = "010" OR m = "101" OR m = "110" OR (m = "111" AND r(2) = '0');
+		alt := m /= "111" OR r(2 downto 1) = "00";
+		dat := val AND NOT an;
+		IF cp_prim(12 downto 8) = "00001" THEN
+			IF cp_prim(13) = '0' THEN
+				ok := ctl OR m = "011";
+			ELSE
+				ok := (ctl AND alt) OR m = "100";
+			END IF;
+			pv := len(0) = '1';
+		ELSE
+			CASE cp_prim(10 downto 8) IS
+				WHEN "000"  => ok := ctl AND alt;
+				WHEN "001"  => ok := dat AND alt;
+				WHEN "010"  => ok := mem AND alt;
+				WHEN "011"  => ok := alt;
+				WHEN "100"  => ok := ctl;
+				WHEN "101"  => ok := dat;
+				WHEN "110"  => ok := mem;
+				WHEN OTHERS => ok := val;
+			END CASE;
+			pv := ((dn OR an) AND NOT (len = x"01" OR len = x"02" OR len = x"04")) OR
+			      (imm AND (cp_prim(13) = '1' OR (len(0) = '1' AND len /= x"01"))) OR
+			      (cp_prim(13) = '1' AND NOT alt);
+		END IF;
+		IF ok THEN cp_ea_ok <= '1'; ELSE cp_ea_ok <= '0'; END IF;
+		IF pv THEN cp_pv <= '1'; ELSE cp_pv <= '0'; END IF;
+	END PROCESS;
+
+	-- data_read as a register load, for MOVES and for cp_rdreg
+	rd_size <= exe_datatype WHEN micro_state /= cp_rdreg ELSE
+	           "00" WHEN cp_prim(7 downto 0) = x"01" ELSE
+	           "01" WHEN cp_prim(7 downto 0) = x"02" ELSE "10";
+	rd_ext  <= load_ext(rd_size, data_read);
+
+	-- the coprocessor's register writes, at the edge that ends the state
+	PROCESS (micro_state, fline_opcode_latch, cp_ea, cp_anew, cp_mmbase, cp_mm, cp_mmcnt, cp_prim, rd_size, rd_ext, cp_read_data, cp_bf_now)
+		VARIABLE n : std_logic_vector(3 downto 0);
+	BEGIN
+		n := fline_opcode_latch(3 downto 0);
+		cp_reg_be <= "000";
+		cp_reg_n  <= '1' & fline_opcode_latch(2 downto 0);
+		cp_reg_d  <= cp_ea;
+		IF micro_state = cp_prea THEN
+			cp_reg_be <= "111";                            -- -(An): the decremented address
+		ELSIF micro_state = cp_fin AND NOT (cp_mm = '1' AND cp_mmcnt /= "0000") THEN
+			IF fline_opcode_latch(5 downto 3) = "011" THEN
+				cp_reg_be <= "111";                        -- (An)+: past the operand(s)
+				IF cp_mm = '0' THEN
+					cp_reg_d <= cp_anew;
+				END IF;
+			ELSIF fline_opcode_latch(5 downto 3) = "100" AND cp_mm = '1' THEN
+				cp_reg_be <= "111";                        -- FMOVEM -(An): below the last register
+				cp_reg_d <= cp_mmbase;
+			END IF;
+		ELSIF micro_state = cp_sccd THEN
+			-- cpScc to Dn: the low byte, all ones or zero (B3)
+			cp_reg_be <= "001";
+			cp_reg_n <= '0' & n(2 downto 0);
+			cp_reg_d(7 downto 0) <= (others => cp_prim(0));
+		ELSIF micro_state = cp_db THEN
+			-- cpDBcc, false: the counter's low word less one (B3)
+			cp_reg_be <= "011";
+			cp_reg_n <= '0' & n(2 downto 0);
+			cp_reg_d(15 downto 0) <= cp_read_data(15 downto 0) - 1;
+		ELSIF micro_state = cp_rdreg THEN
+			-- a register destination (5.7): Dn takes the low byte or word, An
+			-- a sign-extended one
+			cp_reg_be <= load_lanes(rd_size, n(3));
+			cp_reg_n <= n;
+			cp_reg_d <= rd_ext;
+		END IF;
+		IF cp_bf_now = '1' THEN
+			cp_reg_be <= "000";        -- (B5c: a faulted beat writes no register)
+		END IF;
+	END PROCESS;
+
+-----------------------------------------------------------------------------
+-- the coprocessor interface's registers (7d)
+-----------------------------------------------------------------------------
+	-- cp_cir follows the beat as state follows setstate; cp_prim is the
+	-- response read's word at its completion; cp_trap_pc marks a
+	-- coprocessor exception's frame until the next instruction.
+	PROCESS (clk)
+	BEGIN
+		IF rising_edge(clk) THEN
+			IF Reset = '1' THEN
+				cp_cir <= '0';
+				cp_prim <= (others => '0');
+				cp_pcdone <= '0';
+				cp_trap_pc <= '0';
+				cp_init <= '0';
+				cp_bfr <= '0';
+			ELSIF clkena_lw = '1' AND cp_bf_now = '1' THEN
+				-- a dialog's beat has faulted (B5c): none of what its end would
+				-- have loaded, so the frame holds the state it was issued in
+				cp_cir <= '0';
+			ELSIF clkena_lw = '1' THEN
+				cp_cir <= cp_cir_next;
+				IF (micro_state = cp_rspw OR micro_state = cp_fmtw) AND beat_valid = '1' THEN
+					cp_prim <= data_read(15 downto 0);     -- (B4: the save or restore CIR's format word)
+					cp_pcdone <= '0';
+				END IF;
+				IF micro_state = cp_pcw THEN
+					cp_pcdone <= '1';
+				END IF;
+				-- B2: the operand's address, count and data
+				IF micro_state = cp_eat AND cp_ss = '1' THEN
+					-- B4: a save's count is its format word's length, none
+					-- for the empty frame ($00); -(An) goes down by the whole
+					-- frame, format word included, before the frame is
+					-- written (881UM 6.4.3).  The first extension word came
+					-- with the operation word, at the address after it.
+					cp_half <= '0';
+					cp_mm <= '0';
+					cp_w <= pmmu_brief;
+					cp_pcbase <= fline_opcode_pc;
+					IF cp_prim(15 downto 12) = "0000" THEN
+						cp_len <= x"00";
+					ELSE
+						cp_len <= cp_prim(7 downto 0);
+					END IF;
+					IF fline_opcode_latch(5 downto 3) = "100" THEN
+						IF cp_prim(15 downto 12) = "0000" THEN
+							cp_ea <= cp_an - 4;
+						ELSE
+							cp_ea <= cp_an - 4 - cp_prim(7 downto 0);
+						END IF;
+					ELSE
+						cp_ea <= cp_an;
+					END IF;
+				ELSIF micro_state = cp_eat AND cp_scc = '1' THEN
+					-- B3: cpScc's destination is one byte (-(A7)/(A7)+: 2)
+					cp_len <= x"01";
+					cp_half <= '0';
+					cp_mm <= '0';
+					cp_pcbase <= TG68_PC;
+					IF fline_opcode_latch(5 downto 3) = "100" THEN
+						IF fline_opcode_latch(2 downto 0) = "111" THEN
+							cp_ea <= cp_an - 2;
+						ELSE
+							cp_ea <= cp_an - 1;
+						END IF;
+					ELSE
+						cp_ea <= cp_an;
+					END IF;
+					IF fline_opcode_latch(2 downto 0) = "111" THEN
+						cp_anew <= cp_an + 2;
+					ELSE
+						cp_anew <= cp_an + 1;
+					END IF;
+				ELSIF micro_state = cp_eat THEN
+					cp_len <= cp_prim(7 downto 0);
+					cp_half <= '0';
+					cp_pcbase <= TG68_PC;
+					IF cp_prim(12 downto 8) = "00001" THEN
+						cp_mm <= '1';
+					ELSE
+						cp_mm <= '0';
+					END IF;
+					IF fline_opcode_latch(5 downto 3) = "100" AND cp_prim(12 downto 8) /= "00001" THEN
+						-- -(An): down by the length first (a byte through A7: 2)
+						IF fline_opcode_latch(2 downto 0) = "111" AND cp_prim(7 downto 0) = x"01" THEN
+							cp_ea <= cp_an - 2;
+						ELSE
+							cp_ea <= cp_an - cp_prim(7 downto 0);
+						END IF;
+					ELSE
+						cp_ea <= cp_an;
+					END IF;
+					IF fline_opcode_latch(2 downto 0) = "111" AND cp_prim(7 downto 0) = x"01" THEN
+						cp_anew <= cp_an + 2;
+					ELSE
+						cp_anew <= cp_an + cp_prim(7 downto 0);
+					END IF;
+				END IF;
+				-- B4: a save's frame from its last long down, after the
+				-- format word; a restore's from the long after the format
+				-- word up, its count and (An)+'s final An from the memory
+				-- copy (the empty frame: four bytes)
+				IF micro_state = cp_sfw THEN
+					cp_ea <= cp_ea + cp_len;
+				END IF;
+				IF micro_state = cp_rfr AND beat_valid = '1' THEN
+					cp_data <= data_read;
+				END IF;
+				IF micro_state = cp_rfww THEN
+					cp_ea <= cp_ea + 4;
+					cp_len <= cp_data(23 downto 16);
+					IF cp_data(31 downto 28) = "0000" THEN
+						cp_anew <= cp_ea + 4;
+					ELSE
+						cp_anew <= cp_ea + 4 + cp_data(23 downto 16);
+					END IF;
+				END IF;
+				IF (micro_state = cp_extw OR micro_state = cp_dlw) AND beat_valid = '1' THEN
+					cp_w <= data_read(15 downto 0);        -- (B3: a displacement word)
+				END IF;
+				-- B3: cpTRAPcc's operand words counted; its frame's PC
+				IF micro_state = cp_cond THEN
+					cp_half <= '0';
+				ELSIF micro_state = cp_tsk THEN
+					cp_half <= '1';
+				END IF;
+				IF micro_state = cp_trp THEN
+					cp_npc <= TG68_PC;
+				END IF;
+				-- B3, frame $9's fields: scanPC as the primitive arrives (a
+				-- cpBcc's is its displacement's first word, UM 10.4.1); tempEA
+				-- one step after each state that computes cp_ea, so the last
+				-- one's value stays; RTE of $9 bringing them back
+				IF micro_state = cp_dsp THEN
+					IF fline_opcode_latch(8 downto 7) = "01" THEN
+						cp_scanpc <= fline_opcode_pc;
+					ELSE
+						cp_scanpc <= TG68_PC;
+					END IF;
+				END IF;
+				IF micro_state = cp_eat OR micro_state = cp_ea1 OR micro_state = cp_extw2 OR
+				   micro_state = cp_fbd OR micro_state = cp_fmi OR micro_state = cp_fod THEN
+					cp_tea_ld <= '1';
+				ELSE
+					cp_tea_ld <= '0';
+				END IF;
+				IF cp_tea_ld = '1' THEN
+					cp_tea <= cp_ea;
+				END IF;
+				IF micro_state = rte5 AND beat_valid = '1' AND rte_format_word(15 downto 12) = "1001" THEN
+					CASE rot_cnt IS
+						WHEN "000011" => cp_rte_pc <= data_read;         -- +$08
+						WHEN "000010" => cp_rte_iw <= data_read;         -- +$0C
+						WHEN "000001" => cp_tea <= data_read;            -- +$10
+						WHEN OTHERS   => NULL;
+					END CASE;
+				END IF;
+				IF trap_cp9 = '1' OR (micro_state = cp_irq AND interrupt = '1' AND trap_interrupt = '1' AND
+				                      fline_opcode_latch(8 downto 6) /= "100") THEN
+					cp_f9 <= '1';
+				ELSIF setopcode = '1' OR micro_state = trap3 THEN
+					-- trap3 (KNOWN ISSUES 28): the frame is stacked; an exception
+					-- before the handler's first instruction (a higher interrupt
+					-- pending there) is the handler's - format $0 at its address
+					cp_f9 <= '0';
+				END IF;
+				-- the full extension format (UM 2.2, KNOWN ISSUES 20: A/UX's
+				-- StartMonitor's FMOVE.W ([bd],od),FP0): cp_w keeps the extension
+				-- word throughout; cp_ea starts at the base (An, or the extension
+				-- word's address for PC; none if BS) plus the index when it comes
+				-- before any indirection (IS = 0 and I/IS = 0xx), then takes bd,
+				-- the pointer (with a postindex added: I/IS = 1xx), and od.  A long
+				-- displacement's high word waits in cp_data(31:16), cp_half
+				-- counting - both in a dialog's fault frame, as cp_ea and cp_w are.
+				IF micro_state = cp_ea1 AND cp_w(8) = '1' AND
+				   (fline_opcode_latch(5 downto 3) = "110" OR fline_opcode_latch(5 downto 0) = "111011") THEN
+					cp_half <= '0';
+					IF cp_w(6) = '0' AND cp_w(2) = '0' THEN
+						cp_ea <= cp_fbase + cp_xn;
+					ELSE
+						cp_ea <= cp_fbase;
+					END IF;
+				ELSIF micro_state = cp_ea1 THEN
+					CASE fline_opcode_latch(5 downto 3) IS
+						WHEN "101" =>
+							cp_ea <= cp_an + ((31 downto 16 => cp_w(15)) & cp_w);
+						WHEN "110" =>
+							cp_ea <= cp_an + ((31 downto 8 => cp_w(7)) & cp_w(7 downto 0)) + cp_xn;
+						WHEN OTHERS =>
+							CASE fline_opcode_latch(2 downto 0) IS
+								WHEN "000" => cp_ea <= (31 downto 16 => cp_w(15)) & cp_w;
+								WHEN "001" => cp_wh <= cp_w;
+								WHEN "010" => cp_ea <= cp_pcbase + ((31 downto 16 => cp_w(15)) & cp_w);
+								WHEN OTHERS => cp_ea <= cp_pcbase + ((31 downto 8 => cp_w(7)) & cp_w(7 downto 0)) + cp_xn;
+							END CASE;
+					END CASE;
+				END IF;
+				IF (micro_state = cp_fbd OR micro_state = cp_fod) AND beat_valid = '1' THEN
+					-- bd or od: a word sign-extended, or a long's two words
+					IF (micro_state = cp_fbd AND cp_w(5 downto 4) = "11") OR
+					   (micro_state = cp_fod AND cp_w(1 downto 0) = "11") THEN
+						IF cp_half = '0' THEN
+							cp_data(31 downto 16) <= data_read(15 downto 0);
+							cp_half <= '1';
+						ELSE
+							cp_ea <= cp_ea + (cp_data(31 downto 16) & data_read(15 downto 0));
+							cp_half <= '0';
+						END IF;
+					ELSE
+						cp_ea <= cp_ea + ((31 downto 16 => data_read(15)) & data_read(15 downto 0));
+					END IF;
+				END IF;
+				IF micro_state = cp_fmi AND beat_valid = '1' THEN
+					-- the pointer; a postindex (IS = 0, I/IS = 1xx) after it
+					IF cp_w(6) = '0' AND cp_w(2) = '1' THEN
+						cp_ea <= data_read + cp_xn;
+					ELSE
+						cp_ea <= data_read;
+					END IF;
+				END IF;
+				IF micro_state = cp_extw2 AND beat_valid = '1' THEN
+					cp_ea <= cp_wh & data_read(15 downto 0);
+				END IF;
+				IF (micro_state = cp_mrdw OR micro_state = cp_ordw) AND beat_valid = '1' THEN
+					cp_data <= data_read;
+				END IF;
+				IF micro_state = cp_oww OR micro_state = cp_mww THEN
+					IF cp_ss = '1' AND cp_frcp = '1' THEN
+						cp_ea <= cp_ea - 4;                -- a save's frame: downward (B4)
+					ELSE
+						cp_ea <= cp_ea + cp_part;
+					END IF;
+					cp_len <= cp_len - cp_part;
+				END IF;
+				IF micro_state = cp_rdreg THEN
+					cp_len <= x"00";
+				END IF;
+				IF micro_state = cp_imw AND beat_valid = '1' THEN
+					IF cp_part = "100" AND cp_half = '0' THEN
+						cp_data(31 downto 16) <= data_read(15 downto 0);
+						cp_half <= '1';
+					ELSE
+						IF cp_part = "001" THEN
+							cp_data(7 downto 0) <= data_read(7 downto 0);
+						ELSE
+							cp_data(15 downto 0) <= data_read(15 downto 0);
+						END IF;
+						cp_half <= '0';
+					END IF;
+				END IF;
+				IF micro_state = cp_rselw AND beat_valid = '1' THEN
+					cp_mmcnt <= ("000" & data_read(15)) + ("000" & data_read(14)) + ("000" & data_read(13)) +
+					            ("000" & data_read(12)) + ("000" & data_read(11)) + ("000" & data_read(10)) +
+					            ("000" & data_read(9)) + ("000" & data_read(8));
+					cp_mmbase <= cp_ea;
+				END IF;
+				IF micro_state = cp_mmreg AND cp_mmcnt /= "0000" THEN
+					cp_len <= cp_prim(7 downto 0);
+					cp_mmcnt <= cp_mmcnt - 1;
+					IF fline_opcode_latch(5 downto 3) = "100" THEN
+						-- -(An): each register below the last (5.14 step 3)
+						cp_mmbase <= cp_mmbase - cp_prim(7 downto 0);
+						cp_ea <= cp_mmbase - cp_prim(7 downto 0);
+					END IF;
+				END IF;
+				IF trap_cp = '1' OR (micro_state = cp_irq AND interrupt = '1' AND trap_interrupt = '1' AND
+				                     fline_opcode_latch(8 downto 6) = "100") THEN
+					cp_trap_pc <= '1';                 -- (B3: cpSAVE's interrupt, frame $0 at it)
+				ELSIF setopcode = '1' OR micro_state = trap3 THEN
+					cp_trap_pc <= '0';
+				END IF;
+				IF trap_cptrap = '1' THEN
+					cp_trap2 <= '1';
+				ELSIF setopcode = '1' OR micro_state = trap3 THEN
+					cp_trap2 <= '0';
+				END IF;
+				-- B5: a branch taken (cp_bcc, not cpSAVE/cpRESTORE's PC reset)
+				-- is a change of flow for T0 trace
+				IF micro_state = cp_bcc AND cp_ss = '0' THEN
+					cp_cof <= '1';
+				ELSIF setopcode = '1' THEN
+					cp_cof <= '0';
+				END IF;
+				-- B5: the initiating access is on the bus from the edge that
+				-- schedules it (cp_decode's command, condition or save read;
+				-- cp_rfw's restore write) to the end of its beat
+				IF (micro_state = cp_decode AND fline_context_valid = '1' AND
+				    fline_opcode_latch(8 downto 6) /= "101") OR micro_state = cp_rfw THEN
+					cp_init <= '1';
+				ELSIF micro_state = cp_rsp OR micro_state = cp_fmtw OR micro_state = cp_rfww THEN
+					cp_init <= '0';
+				END IF;
+				-- B5c: the beat a dialog state schedules, as it goes out
+				IF cp_st_enc(next_micro_state) /= "00000" AND setstate /= "01" THEN
+					cp_bk_st  <= cp_st_enc(next_micro_state);
+					cp_bk_ss  <= setstate;
+					cp_bk_dt  <= datatype;
+					cp_bk_cir <= cp_cir_next;
+					cp_bk_mem <= cp_mem_next;
+					cp_bk_off <= cp_cir_off;
+					cp_bk_wd  <= cp_wdata;
+					cp_bk_pc  <= TG68_PC;
+				END IF;
+				IF micro_state = cp_bf THEN
+					cp_bfr <= '1';
+				ELSIF setopcode = '1' OR micro_state = trap3 THEN   -- (KNOWN ISSUES 28: the frame is stacked)
+					cp_bfr <= '0';
+				END IF;
+				-- B5c: RTE of a long frame - its internal words, for a
+				-- dialog's (the marker at $38) to be loaded back
+				IF micro_state = rte5 AND beat_valid = '1' AND rte_format_word(15 downto 12) = "1011" THEN
+					CASE rot_cnt IS
+						WHEN "010010" => cp_rb_pcb  <= data_read;   -- $14
+						WHEN "010000" => cp_rb_tea  <= data_read;   -- $1C
+						WHEN "001111" => cp_rb_opc  <= data_read;   -- $20
+						WHEN "001101" => cp_rb_w    <= data_read;   -- $28
+						WHEN "001011" => cp_rb_prim <= data_read;   -- $30
+						WHEN "001001" => cp_rb      <= data_read;   -- $38
+						WHEN "001000" => cp_rb_wd   <= data_read;   -- $3C
+						WHEN "000111" => cp_rb_ea   <= data_read;   -- $40
+						WHEN "000110" => cp_rb_data <= data_read;   -- $44
+						WHEN "000101" => cp_rb_anew <= data_read;   -- $48
+						WHEN "000100" => cp_rb_mmb  <= data_read;   -- $4C
+						WHEN "000011" => cp_rb_iw   <= data_read;   -- $50
+						WHEN "000010" => cp_rb_spc  <= data_read;   -- $54
+						WHEN OTHERS   => NULL;
+					END CASE;
+				END IF;
+				IF micro_state = cp_rsm THEN
+					cp_prim   <= cp_rb_prim(31 downto 16);
+					cp_len    <= cp_rb_prim(15 downto 8);
+					cp_mm     <= cp_rb_prim(7);
+					cp_half   <= cp_rb_prim(6);
+					cp_pcdone <= cp_rb_prim(5);
+					cp_cof    <= cp_rb_prim(4);
+					cp_mmcnt  <= cp_rb_prim(3 downto 0);
+					cp_bk_st  <= cp_rb(24 downto 20);
+					cp_bk_ss  <= cp_rb(19 downto 18);
+					cp_bk_dt  <= cp_rb(17 downto 16);
+					cp_bk_cir <= cp_rb(15);
+					cp_bk_mem <= cp_rb(14);
+					cp_bk_off <= cp_rb(13 downto 9);
+					cp_bk_wd  <= cp_rb_wd;
+					cp_ea     <= cp_rb_ea;
+					cp_data   <= cp_rb_data;
+					cp_anew   <= cp_rb_anew;
+					cp_mmbase <= cp_rb_mmb;
+					cp_w      <= cp_rb_w(31 downto 16);
+					cp_wh     <= cp_rb_w(15 downto 0);
+					cp_pcbase <= cp_rb_pcb;
+					cp_tea    <= cp_rb_tea;
+					cp_scanpc <= cp_rb_spc;
+				END IF;
+			END IF;
+		END IF;
+	END PROCESS;
+
 -----------------------------------------------------------------------------
 -- brief
 -----------------------------------------------------------------------------
@@ -2635,11 +4731,11 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 	BEGIN
 		
 		IF rising_edge(clk) THEN
-			-- BUG FIX: Use clkena_in instead of clkena_lw for trap_vector updates
+			-- BUG FIX: Use clkena_core instead of clkena_lw for trap_vector updates
 			-- During RTE format error detection, clkena_lw may be '0' (memmaskmux(3)='0')
 			-- which prevented trap_format_error from updating trap_vector properly.
 			-- This caused exception 8 (privilege) instead of exception 14 (format error).
-			IF clkena_in='1' THEN
+			IF clkena_core='1' THEN
 				trap_vector(31 downto 10) <= (others => '0');
 				IF trap_illegal='1' THEN
 					trap_vector(9 downto 0) <= "00" & X"10";
@@ -2671,6 +4767,17 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 				END IF;
 				IF trap_1111='1' THEN
 					trap_vector(9 downto 0) <= "00" & X"2C";
+				END IF;
+				IF trap_cptrap='1' THEN
+					trap_vector(9 downto 0) <= "00" & X"1C";                 -- cpTRAPcc (B3)
+				END IF;
+				IF trap_cppv='1' THEN
+					trap_vector(9 downto 0) <= "00" & X"34";                 -- an MPU-detected protocol violation (B3)
+				END IF;
+				IF trap_cp='1' AND trap_cpfmt='1' THEN
+					trap_vector(9 downto 0) <= "00" & X"38";                 -- cpSAVE/cpRESTORE's format error (B4)
+				ELSIF trap_cp='1' THEN
+					trap_vector(9 downto 0) <= cp_prim(7 downto 0) & "00";   -- the primitive's vector (7d)
 				END IF;
 				IF trap_trap='1' AND trap_trace='0' THEN
 					trap_vector(9 downto 0) <= "0010" & opcode(3 downto 0) & "00";
@@ -2753,8 +4860,12 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 		END IF;	 
 		
 		IF rising_edge(clk) THEN
-			IF clkena_in='1' THEN
-				IF exec(get_2ndOPC)='1' OR (state="10" AND memread(0)='1') THEN
+			IF clkena_core='1' THEN
+				-- the operand's start address: its first beat is the one after a beat
+				-- that strobed nothing (memread reset at operand start). Not "no LDS":
+				-- since 1.15 a byte beat at an even address can sit mid-operand (the
+				-- long boundary of a five-byte bit field at an odd offset).
+				IF exec(get_2ndOPC)='1' OR (state="10" AND memread(1 downto 0)="11") THEN
 					tmp_TG68_PC <= addr;
 				END IF;
 					use_base <= '0';
@@ -2763,8 +4874,29 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 					   (state = "00" OR (state(1) = '1' AND memmaskmux(3) = '1' AND setstate = "00")) THEN
 						memaddr_delta_rega <= TG68_PC_add;
 						use_base <= '0';
-					ELSIF (micro_state = rte5 AND rot_cnt = "000001" AND rte_fmt_a_replay_needed = '1') OR
-					      micro_state = rte_mmu_replay THEN
+					-- A coprocessor interface register (7d): CPU space $20000 + CpID
+					-- x $2000 + the register (UM 10.1.4.2), an absolute address for
+					-- the beat this state schedules.  The CpID is the operation
+					-- word's - after an RTE of frame $9, the frame's (B3).
+					ELSIF cp_cir_next = '1' AND memmaskmux(3) = '1' THEN
+						memaddr_delta_rega <= x"0002" & fline_opcode_latch(11 downto 9) & x"00" & cp_cir_off;
+						use_base <= '0';
+					-- ... and an operand's memory part at cp_ea (B2); a split
+					-- operand's later beats take the adder's address below
+					ELSIF cp_mem_next = '1' AND memmaskmux(3) = '1' THEN
+						memaddr_delta_rega <= cp_ea;
+						use_base <= '0';
+					-- Do not replace the frame address after only the first word of the
+					-- final longword. rte5 remains active until clkena_lw, and changing
+					-- the address while memmaskmux(3)='0' makes the second frame word
+					-- translate the replay target using supervisor FC. Besides losing the
+					-- frame word, an invalid supervisor translation latches a false fault
+					-- before rte_mmu_replay can apply the stacked user FC. Load the replay
+					-- address only on the completed final-datum edge; state and micro_state
+					-- advance to the write/replay state on that same edge.
+					ELSIF (micro_state = rte5 AND rot_cnt = "000001" AND
+					       rte_fmt_a_replay_needed = '1' AND memmaskmux(3) = '1') OR
+					      (micro_state = rte_mmu_replay AND memmaskmux(3) = '1') THEN
 						memaddr_delta_rega <= rte_fmt_a_fault_addr;
 						use_base <= '0';
 					-- BUG #149 FIX: MOVES states AND bus access pending need use_base='1' for address register EA
@@ -2804,9 +4936,15 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 					memaddr_delta_rega <= moves_ea_latched;
 					use_base <= moves_ea_use_base;
 				-- MOVES (An)/(An)+: use base register directly (addr = reg_QA + 0)
-				ELSIF (micro_state = moves0 OR micro_state = moves1 OR moves_bus_pending = '1') AND
-				    (moves_ea_areg = '1' OR opcode(5 downto 3)="010" OR opcode(5 downto 3)="011" OR opcode(5 downto 3)="100") AND
-				    opcode(5 downto 3) /= "100" AND
+				-- In moves0 and moves1 the CURRENT opcode's mode decides; moves_ea_areg
+				-- (latched at moves1) is the PREVIOUS MOVES's until then, and it made
+				-- this branch set up base + 0 - the base register's VALUE - as the
+				-- address of the NEXT cycle's fetch for a (xxx).L or (d16,An) MOVES
+				-- that followed an (An)-form one (the third round's supervisor random
+				-- sweep, every seed, 2026-10-21; sim/predec_fault CASESET=sabs 6-7).
+				ELSIF (((micro_state = moves0 OR micro_state = moves1) AND
+				        (opcode(5 downto 3)="010" OR opcode(5 downto 3)="011")) OR
+				       (moves_bus_pending = '1' AND moves_ea_areg = '1' AND opcode(5 downto 3) /= "100")) AND
 				    memmaskmux(3)='1' THEN
 					memaddr_delta_rega <= (others => '0');  -- No delta for simple (An)/(An)+ mode, first word only
 					use_base <= '1';  -- Force memaddr_reg = reg_QA
@@ -2889,10 +5027,13 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 						IF micro_state = pmove_mem_to_mmu_hi AND
 						   (pmmu_brief(14 downto 10)="10010" OR pmmu_brief(14 downto 10)="10011") THEN
 							-- READ direction: LO word bus read is initiated by HI handler (setstate="10").
-							-- During HI longword bus cycle, mem_addsub ELSIF contaminates delta_rega
-							-- with the second-word address (EA+2) on clkena_in edges where memmaskmux(3)='0'.
-							-- Correct the LO address to EA+4 by adding 2 to the contaminated addr.
-							memaddr_delta_rega <= addr + 2;
+							-- addr is the HI long's last beat; the LO long starts past the
+							-- bytes that beat moves, EA+4 (SE30_PLAN.md 1.15 item 4's rule).
+							-- The constant 2 was the 16-bit shape's (last beat at EA+2): on
+							-- the 32-bit port the long is one beat at EA and the LO long was
+							-- read at EA+2 (EA+5 on an 8-bit port) - PMOVE (A0),CRP in the
+							-- ROM's _SwapMMUMode, found by sim/cpfpu b5d (plan 8.9.4 B5c).
+							memaddr_delta_rega <= addr + ("00000000000000000000000000000" & beat_step);
 							use_base <= '0';
 							-- (An) / (An)+ / -(An) modes: zero delta, use register base
 						-- For -(An), the register was already decremented by presub during
@@ -2938,7 +5079,18 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 				-- TG68_PC_add (PC+2). The wrong address is used for the first fetch cycle,
 				-- corrupting last_opc_read. Fix: exclude this case so we fall through to
 				-- the setstate="00" ELSIF at line 2033 which correctly uses TG68_PC_add.
-				ELSIF (memmaskmux(3)='0' OR exec(mem_addsub)='1') AND NOT
+					-- Keep the effective address paired with a directPC beat
+					-- that was released without a real ack. memmask/state are held by
+					-- the same qualifier; advancing only this register would retry the
+					-- high PC word at the low-word address.
+					ELSIF directpc_retry_hold='1' THEN
+						-- Override the per-cycle defaults above as well as holding the
+						-- primary delta. RTE stack reads use A7 as memaddr_reg; dropping
+						-- use_base here redirects the retry to address zero even though
+						-- A7 itself was correctly held by clkena_lw='0'.
+						use_base <= use_base;
+						memaddr_delta_regb <= memaddr_delta_regb;
+					ELSIF (memmaskmux(3)='0' OR exec(mem_addsub)='1') AND NOT
 				      -- BUG #392 FIX: Only block addsub_q for -(An) during setup (state /= "11").
 				      -- During the actual bus write (state="11"), addsub_q provides the +2 word
 				      -- increment needed for the second half of a longword transfer. Without this,
@@ -3010,28 +5162,10 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 						use_base <= '1';
 					END IF;
 				END IF;
-
-				-- LC II post-MMU bsr.w FIX (PMMU-stall address hold):
-				-- The logical-address datapath (memaddr_reg/memaddr_delta -> addr /
-				-- pmmu_addr_log_int) is combinational off these registers, which are
-				-- clocked by clkena_in. clkena_in keeps firing while pmmu_busy='1' (the
-				-- table walker needs it), UNLIKE clkena_lw which freezes micro_state. So a
-				-- CPU read/write (state(1)='1') that stalls on an ATC-miss walk would have
-				-- its in-flight address recomputed mid-walk (e.g. a bsr.w push redirected to
-				-- the branch target via TG68_PC_brw -> TG68_PC_add), committing the access to
-				-- the wrong location. Real 68030 holds the bus address for the whole access;
-				-- mirror that by freezing the address-datapath registers while the PMMU is
-				-- translating a pending CPU access. The longword base->base+2 progression
-				-- resumes after the walk (the 2nd word hits the now-filled ATC, no stall).
-				IF pmmu_busy='1' AND state(1)='1' THEN
-					use_base           <= use_base;
-					memaddr_delta_rega <= memaddr_delta_rega;
-					memaddr_delta_regb <= memaddr_delta_regb;
-				END IF;
-
+					
 		-- only used for movem address update
 --					IF (long_done='0' AND state(1)='1') OR movem_presub='0' THEN
-					if ((memread(0) = '1') and state(1) = '1') or movem_presub = '0' then -- fix for unaligned movem mikej
+					if ((memread(1 downto 0) = "11") and state(1) = '1') or movem_presub = '0' then -- fix for unaligned movem mikej (first beat: see 1.15)
 						memaddr <= addr;
 					END IF;
 			END IF;
@@ -3042,9 +5176,13 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 		memaddr_delta <= memaddr_delta_rega + memaddr_delta_regb;
 
 		-- if access done, and not aligned, don't increment
-        addr <= memaddr_reg+memaddr_delta;
+        -- (IIci timing, 2026-11-17) one three-input sum, not memaddr_delta's adder then a second: Cyclone V
+        -- builds a + b + c as a single ternary carry chain, so no wire between two adders can be stretched
+        -- (build cache8: 8.2 ns between them, -5.5 ns on the PMMU's same-clock check into the wrapper's take).
+        -- The same value: (rega + regb) + reg mod 2^32 = reg + rega + regb.
+        addr <= memaddr_reg + memaddr_delta_rega + memaddr_delta_regb;
         -- route logical address through PMMU for translation
-        pmmu_addr_log_int <= memaddr_reg + memaddr_delta;
+        pmmu_addr_log_int <= memaddr_reg + memaddr_delta_rega + memaddr_delta_regb;
 
 		IF use_base='0' THEN
 			memaddr_reg <= (others=>'0');
@@ -3057,15 +5195,21 @@ PROCESS (brief, OP1out, OP1outbrief, cpu)
 -- PC Calc + fetch opcode
 -----------------------------------------------------------------------------
 PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data, direct_data, next_micro_state, micro_state, stop, make_trace, make_trace_t0, make_berr, IPL_nr, FlagsSR, set_rot_cnt, opcode, writePCbig, set_exec, exec,
-        PC_dataa, PC_datab, setnextpass, last_data_read, TG68_PC_brw, TG68_PC_word, Z_error, trap_trap, trap_trapv, interrupt, tmp_TG68_PC, TG68_PC, use_VBR_Stackframe, writePCnext, pmove_dn_mode, cpu_halted, exe_condition, dbcc_t0_suppress, c_out)
+        PC_dataa, PC_datab, setnextpass, last_data_read, TG68_PC_brw, TG68_PC_word, Z_error, trap_trap, trap_trapv, interrupt, tmp_TG68_PC, TG68_PC, use_VBR_Stackframe, writePCnext, pmove_dn_mode, cpu_halted, exe_condition, dbcc_t0_suppress, c_out,
+        rte_b_resume_refetch, opc_buf_valid, beat_valid, dib_sub_hit, cp_br_sel, cp_br_disp, fline_opcode_pc, cp_irq_take, cp_cof, berr_k)
 	variable v_is_cof : std_logic;  -- T0 trace: change-of-flow instruction
+	variable v_trace_due : std_logic;  -- KNOWN ISSUES 53
 	variable v_irq_pending : std_logic;
 	variable v_pmmu_datatype : std_logic_vector(1 downto 0);
+	variable v_pmmu_beat_rem : integer range 0 to 5;
 	BEGIN
 	
 		PC_dataa <= TG68_PC;
 		IF TG68_PC_brw = '1' THEN
 			PC_dataa <= tmp_TG68_PC;
+		END IF;
+		IF cp_br_sel = '1' THEN
+			PC_dataa <= fline_opcode_pc;     -- a cpBcc: the displacement word's address (7d)
 		END IF;
 		
 		PC_datab(2 downto 0) <= (others => '0');
@@ -3107,14 +5251,28 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 				PC_datab(7 downto 0) <= opcode(7 downto 0);
 			END IF;
 		END IF;
+		IF cp_br_sel = '1' THEN
+			PC_datab <= cp_br_disp;
+		END IF;
 
 		TG68_PC_add <= PC_dataa+PC_datab;
 		
 		setopcode <= '0';
 		setendOPC <= '0';
 		setinterrupt <= '0';
+		trace_drop_fetch <= '0';
 
-		-- T0 trace: combinational change-of-flow detection from opcode
+		-- T0 trace: combinational change-of-flow detection from opcode.
+		-- Instruction set per MC68030 UM 8.1.7 (p.8-12): "all branches, jumps,
+		-- instruction traps, returns, and coprocessor instructions that modify
+		-- the program counter flow", plus "status register manipulations";
+		-- "Instructions that increment the program counter normally do not
+		-- take the trace exception." NOP is deliberately NOT classified as COF
+		-- here: M68000PRM 3.3.5 (p.3-21) calls NOP a change-of-flow for T0
+		-- trace, but that passage describes the on-chip-FPU (68040) pipeline
+		-- sync; the MC68030-specific UM list excludes it, and the opcode
+		-- register holds an injected X"4E71" bubble during exception dispatch,
+		-- which a NOP entry here would spuriously trace at handler entry.
 		v_is_cof := '0';
 		IF cpu(1) = '1' THEN
 			-- BRA (0110 0000): always COF
@@ -3186,6 +5344,22 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 			IF opcode = x"0A7C" THEN
 				v_is_cof := '1';
 			END IF;
+			-- STOP (4E72): loads SR, so it is a "status register manipulation"
+			-- per MC68030 UM 8.1.7 (p.8-12). M68000PRM STOP (p.6-85): "A trace
+			-- exception occurs if instruction tracing is enabled (T0 = 1,
+			-- T1 = 0) when the STOP instruction begins execution", and UM
+			-- p.8-13: a traced STOP "never enters the stopped condition".
+			-- The opcode register still holds 4E72 while stop='1', so this
+			-- term wakes the boundary logic exactly like make_trace does for
+			-- the T1 case (stop clears on setinterrupt).
+			IF opcode = x"4E72" THEN
+				v_is_cof := '1';
+			END IF;
+			-- A coprocessor instruction that branched: cpBcc taken, cpDBcc's
+			-- branch (7d B5; cpTRAPcc's trap is group 2's stacked trace)
+			IF cp_cof = '1' THEN
+				v_is_cof := '1';
+			END IF;
 		END IF;
 		v_irq_pending := '0';
 		IF FlagsSR(2 downto 0)<IPL_nr OR IPL_nr="111" THEN
@@ -3216,16 +5390,47 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 			-- retire before the interrupt is serviced, so defer only the external
 			-- IRQ term across successful RTE retirement. Immediate fault/trace
 			-- cases still keep priority on the same edge.
-			IF ((v_irq_pending = '1') AND opcode /= x"4E73") OR make_trace='1' OR (make_trace_t0='1' AND v_is_cof='1') OR make_berr='1'
-			   OR (pmmu_tc_en='1' AND pmmu_fault='1' AND
+			-- KNOWN ISSUES 46: no group 1 exception (interrupt, trace) on the
+			-- edge an external bus error arrives (berr_k, make_berr not yet
+			-- latched) - the fault dispatches on the next edge, ahead of them
+			-- (group 0, UM 8.1)
+			-- (KNOWN ISSUES 50: but a bus error on the next opcode's fetch
+			-- does not hold back the ended instruction's trace - the faulted
+			-- word is not used (UM 8.1.2); the fetch runs again after the trace
+			-- handler, and the wrapper lets go of this one, cp_berr_ack)
+			IF (((v_irq_pending = '1') AND opcode /= x"4E73") OR make_trace='1' OR (make_trace_t0='1' AND v_is_cof='1'))
+			   AND NOT (berr_k = '1' AND make_berr = '0' AND
+			            NOT (state = "00" AND (make_trace='1' OR (make_trace_t0='1' AND v_is_cof='1')))) THEN
+				setinterrupt <= '1';
+				IF berr_k = '1' AND make_berr = '0' THEN
+					trace_drop_fetch <= '1';
+				END IF;
+			ELSIF make_berr='1'
+			   OR (pmmu_tc_en='1' AND pmmu_fault='1' AND dib_sub_hit='0' AND
 			       ((berr_exception_active='0' AND pmmu_fault_dispatched='0') OR pmmu_fault_was_cleared='1') AND
 			       trap_berr='0' AND trap_mmu_berr='0')
 			   OR TG68_PC(0)='1' THEN
 				setinterrupt <= '1';
-			ELSIF stop='0' THEN
+			ELSIF stop='0' AND NOT (rte_b_resume_refetch='1' AND state /= "00")
+			              AND NOT (state /= "00" AND opc_buf_valid='0')
+			              AND NOT (state = "00" AND beat_valid='0') THEN
+				-- Retire gates:
+				-- (1) Post-$B-RTE forced refetch: hold until a FRESH state="00"
+				--     beat supplies the opcode (rte_b_resume_refetch arm site).
+				-- (2) opc_buf_valid: the buffered word is only consumable if
+				--     its fetch beat was beat_valid-acked (a force-completed
+				--     fetch leaves the previous wrong-position word behind).
+				-- (3) A state="00" retire edge must itself be beat_valid -
+				--     data_read on a fault-released edge is bus garbage.
 				setopcode <= '1';
 			END IF;
-		END IF;	
+		END IF;
+		-- An interrupt taken inside a coprocessor dialog (7d B3): at the
+		-- points cp_irq_take names, through the same dispatch as at a
+		-- boundary (the IACK in int1), cp_irq holding the dialog meanwhile.
+		IF cp_irq_take = '1' OR (micro_state = cp_bf AND make_berr = '1' AND interrupt = '0') THEN
+			setinterrupt <= '1';       -- (B5c: a dialog's bus error, dispatched where it stopped)
+		END IF;
 		setexecOPC <= '0';
 		-- BUG #32 FIX: Allow setstate="01" for PMMU operations ONLY!
 		-- Bug #30 sets setstate="01" to enable clkena_lw, but original check only allowed setstate="00".
@@ -3251,6 +5456,8 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 				addrvalue <= '0';
 				opcode <= X"2E79"; 					--move $0,a7
 				opcode_pc <= (others => '0');
+				opc_buf_valid <= '1';				-- reset presets are retire-valid
+				rte_b_resume_refetch <= '0';
 				trap_interrupt <= '0';
 				interrupt <= '0';
 				last_opc_read  <= X"4EF9";			--jmp nn.l
@@ -3276,25 +5483,43 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					cpu_halted <= '0';
 					pmmu_fault_dispatched <= '0';
 					pmmu_fault_was_cleared <= '0';
+					mmu_restart_pending <= '0';
+					mmu_restart_soft <= '0';
+					soft_dead <= '0';
+					mmu_restart_restore <= '0';
+					berr_pmmu_fault_lastwrite <= '0';
 					berr_fault_addr <= (others => '0');
 					berr_frame_pc <= (others => '0');
 					berr_opcode_saved <= (others => '0');
-					berr_setup_opcode <= (others => '0');
-					berr_setup_exe_pc <= (others => '0');
 					berr_ssw <= (others => '0');
 					berr_data_out_saved <= (others => '0');
 					berr_long_frame <= '0';
 					berr_external_rw <= '1';
 					berr_external_fc <= (others => '0');
 					berr_external_datatype <= "10";
+					berr_external_siz <= "10";
+					berr_external_rmw <= '0';
 					berr_pmmu_datatype <= "10";
+					berr_pmmu_beat_rem <= 4;
 					berr_pmmu_fault_addr <= (others => '0');
 					berr_pmmu_fault_fc <= (others => '0');
 					berr_pmmu_fault_rw <= '1';
+					berr_pmmu_fault_rmw <= '0';
 					berr_pmmu_fault_is_insn <= '0';
 					berr_pmmu_fault_valid <= '0';
+					berr_pmmu_fault_lastwrite <= '0';
+					berr_pmmu_fault_from_rte_replay <= '0';
+					berr_restart_pc <= (others => '0');
+					mmu_restart_pending <= '0';
+					mmu_restart_soft <= '0';
+					soft_dead <= '0';
+					mmu_restart_restore <= '0';
+					flags_shadow <= (others => '0');
+					flags_shadow_take <= '0';
 					berr_external_addr <= (others => '0');
 					memmask <= "111111";
+					op5 <= '0';
+					op_size <= 0;
 					exec_write_back <= '0';
 					-- BUG #70 SIMPLIFICATION: Simple 2-signal initialization
 					pmove_dn_regnum <= (others => '0');
@@ -3312,81 +5537,152 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						trace_pending_group2 <= '0';
 			ELSE
 --				IPL_nr <= NOT IPL;
-				IF clkena_in='1' THEN
-					-- FORMAT-$B CONTINUE-PAST FIX: capture the end-of-instruction PC.
-					-- During operand setup (setstate="01") TG68_PC holds the PC just past
-					-- the faulting instruction's last word. Once the data access starts
-					-- (setstate="10") the prefetch advances TG68_PC up to the prefetch depth
-					-- (~3 words) ahead, so stacking the live TG68_PC in a data bus-fault frame
-					-- overshoots the true next-instruction PC for instructions shorter than the
-					-- prefetch (the Mac OS BERR-probe forms). A DF-cleared "continue-past" RTE
-					-- then resumes too far and derails. Latch the setup-phase PC; the external
-					-- data-fault frame build below stacks THIS instead of TG68_PC.
-					IF setstate = "01" THEN
-						instr_boundary_pc <= TG68_PC;
-						-- CONTINUE-PAST FIX v2: also latch the FAULTING instruction's opcode and
-						-- start PC here (pre-fault). These feed the external-data-fault frame:
-						-- resume PC = berr_setup_exe_pc + decoded length, opcode field = this
-						-- opcode (so rte_mmu_fix decodes the real move, not the clobbered 4E71).
-						berr_setup_opcode <= opcode;
-						berr_setup_exe_pc <= exe_pc;
-					END IF;
-					-- LC II post-MMU bsr.w FIX (part 2 — longword word-counter hold):
-					-- Freeze the longword word counter (memmask/memread) during a PMMU stall
-					-- of ANY access (fetch state="00" OR data read/write state(1)='1'), not
-					-- just fetches. Without this, a longword WRITE whose first word misses the
-					-- ATC keeps advancing the word position (high->low) while it waits for the
-					-- walk, so the data marches to the low word while the held address still
-					-- points at the high-word slot -> the longword collapses to a single
-					-- mis-valued word ($0130 at $1ff3c4, $1ff3c6 never written). Holding the
-					-- counter (with the address-datapath hold above) keeps word0 stable until
-					-- the walk commits it; word1 then advances normally (ATC hit, no stall).
-					IF NOT ((state = "00" OR state(1) = '1') AND pmmu_busy = '1') THEN
-						memmask <= memmask(3 downto 0)&"11";
+				IF clkena_core='1' THEN
+					IF NOT (state = "00" AND pmmu_busy = '1') AND directpc_retry_hold='0' THEN
+						-- consumed by the beat's width (1.15 item 4); a beat that moved
+						-- nothing shifts a word, as it always did
+						CASE beat_n IS
+							WHEN 1 => memmask <= memmask(4 downto 0)&'1';
+							WHEN 3 => memmask <= memmask(2 downto 0)&"111";
+							WHEN 4 => memmask <= memmask(1 downto 0)&"1111";
+							WHEN OTHERS => memmask <= memmask(3 downto 0)&"11";
+						END CASE;
+						IF memmaskmux(3)='1' THEN
+							op5 <= '0';
+						ELSIF memmask="100000" THEN
+							op5 <= '1';
+						END IF;
+						IF memread(1 downto 0)="11" THEN
+							op_size <= beat_rem;
+						END IF;
 						memread <= memread(1 downto 0)&memmaskmux(5 downto 4);
 					END IF;
 --					IF wbmemmask(5 downto 4)="11" THEN
 --						wbmemmask <= memmask;
 --					END IF;
-					-- CONTINUE-PAST FIX: PC+2 only for the PMMU software-fix path
-					-- (bit9=1, which stacks the live TG68_PC). The OS continue-past
-					-- case (bit9=0) keeps the next-instruction PC already restored from
-					-- the stacked frame (instr_boundary_pc); only its register is written.
-					IF rte_mmu_fix_commit='1' AND rte_mmu_fix_ssw(9)='1' THEN
-						TG68_PC <= TG68_PC + 2;
+					IF rte_mmu_fix_commit='1' THEN
+						-- Skip the COMPLETED instruction: opcode + its source EA
+						-- extension words (the fixed +2 only suited (An) forms;
+						-- a committed (d16,An) resumed INTO its own extension
+						-- word - MuForce loop shape on multi-word MOVEs).
+						TG68_PC <= TG68_PC + rte_mmu_fix_len;
+					ELSIF rte_rmc_skip='1' THEN
+						TG68_PC <= rte_rmc_skip_pc;
 					ELSIF exec(directPC)='1' THEN
-						TG68_PC <= data_read;
+						-- A read aborted by a PMMU fault must not supply the PC.
+						-- Register-bound faulted loads are undone by the restart
+						-- rollback, but directPC consumers (RTS/RTE/JMP-indirect)
+						-- redirect the instruction stream immediately: with the
+						-- translation faulted the bus data is garbage, and an ODD
+						-- garbage PC fires the Group-0 address-error check while
+						-- the fault's own dispatch is raising berr_exception_active
+						-- -> HALT_CTX_C double-fault halt (T16 RTS pop on an
+						-- invalidated page; hardware: NetBSD fork-return halt with
+						-- PC=$00000001 at exe_pc=$0E0122BA). Holding the old PC is
+						-- safe: the fault dispatches, the frame stacks the rollback
+						-- PC, and the instruction re-executes with valid data.
+						-- beat_valid (the wrapper's TRUE ready-ack) replaces the
+						-- earlier live-fault + first-fire-latch scoping, which
+						-- raced on hardware (PC=$1 recurred at the exec boundary).
+						-- Two-tier commit. Tier 1: a clean completed longword.
+						-- Tier 2 (beacon 0014/0015 NetBSD lockup): the sticky
+						-- bus_beat_poisoned flag outlives the datum that was
+						-- actually released (a parasitic prefetch beat squashed
+						-- without a dispatch, inside the RTE's microcode where
+						-- no setopcode can clear it - DPCW showed the pop beats
+						-- themselves CLEAN, bv=1). Refusing the commit then lets
+						-- the RTE/RTS complete micro-code-wise (A7 advanced)
+						-- while the PC keeps the OLD stream: execution sails on
+						-- past the return (hardware: kernel exe_pc=$3B4C after
+						-- the $B RTE at $276A, then a wild JMP to stream data
+						-- $2F3C1400 and a double-fault halt on the wrong stack).
+						-- Tier 2 commits when the stale flag is the ONLY veto:
+						-- THIS datum's beats were all acked (beat_valid at the
+						-- completion edge, bus_datum_dirty clear - a released
+						-- beat inside the datum leaves it misassembled, e.g.
+						-- {SR,PClo}, and must keep refusing) and nothing is
+						-- pending to rescue the instruction (no make_berr, no
+						-- trapmake, no live PMMU fault - a real fault-released
+						-- datum always has those set by its completion edge:
+						-- id12/T16 protection intact).
+						-- Tier-2 fault terms are INSN-EXEMPT: a directPC pop is a
+						-- DATA read, so a pending/live fault flagged as an
+						-- instruction fetch is by definition PARASITIC here (the
+						-- speculative fall-through prefetch at the RTE tail - T27).
+						-- It must not veto: the redirect is precisely what discards
+						-- the speculative word, after which the never-consumed
+						-- fault squashes. A fault on the pop itself is a data
+						-- fault (is_insn=0) and still refuses (id12/T16).
+						IF clkena_lw='1' AND
+						   ((beat_valid='1' AND bus_beat_poisoned='0' AND
+						    (pmmu_tc_en='0' OR pmmu_fault='0')) OR
+						    dib_sub_hit='1' OR
+						    (beat_valid='1' AND bus_datum_dirty='0' AND
+							     (make_berr='0' OR
+							      (berr_pmmu_fault_valid='1' AND
+							       berr_pmmu_fault_is_insn='1')) AND
+						     trapmake='0' AND
+						     (pmmu_tc_en='0' OR pmmu_fault='0' OR
+						      pmmu_fault_is_insn_out='1'))) THEN
+							TG68_PC <= data_read;
+						END IF;
 					ELSIF exec(ea_to_pc)='1' THEN
-						TG68_PC <= addr;
+						-- A faulted memory-indirect JMP/JSR must leave the old PC
+						-- intact until the bus-error restart dispatches. Committing
+						-- addr here turns the released pointer beat into a control
+						-- transfer (hardware: JMP ([PC+bd]) fault at $9174 committed
+						-- $2F3CFFFF, then address-error double-faulted).
+						IF ea_to_pc_datum_invalid='0' THEN
+							TG68_PC <= addr;
+						END IF;
+					ELSIF TG68_PC_brw = '1' AND brdisp_bad = '1' THEN
+						NULL;   -- KNOWN ISSUES 29: no branch on a released displacement; the restart re-runs it
 					ELSIF (((state ="00") AND pmmu_busy='0') OR TG68_PC_brw = '1') AND stop='0'
 					      AND NOT (micro_state = pmmu_ld_nn AND nextpass = '1') THEN
 						TG68_PC <= TG68_PC_add;
 					END IF;
 
-					-- BUG #53 FIX: Move extension word capture to clkena_in block (1-stage pipeline)
+					-- BUG #53 FIX: Move extension word capture to clkena_core block (1-stage pipeline)
 					-- Previously in clkena_lw block, which never executed for PMOVE memory EA modes!
 					-- PMOVE memory EA sets memmask="100111" → clkena_lw='0' → brief never captured
+					-- beat_valid/opc_buf_valid gating: an extension word from a
+					-- force-completed (faulted) fetch beat is bus garbage; the
+					-- consumer-gated restart dispatches for the fault, so
+					-- HOLDING brief here is safe - the instruction re-executes
+					-- with real data. A garbage extension otherwise computes a
+					-- garbage EA and the STORE lands at a wrong address (the
+					-- NetBSD pool-page corruption class).
 					IF getbrief='1' THEN
-						IF next_micro_state = pmove_decode AND fline_context_valid='0' AND clkena_lw='0' THEN
+						IF (next_micro_state = pmove_decode OR next_micro_state = cp_decode) AND fline_context_valid='0' AND clkena_lw='0' THEN
 							-- After PMMU translation resumes an instruction fetch, the first
 							-- F-line extension word can already be on the bus while data_read
 							-- still holds the opcode word from the previous fetch. Capture the
 							-- live bus word so PMOVE/PFLUSH/PTEST/PLOAD decode sees the real
 							-- extension instead of reusing the opcode.
-							brief <= data_in;
+							IF beat_valid='1' THEN
+								brief <= lane_in(31 downto 16);
+							END IF;
 						ELSIF state(1)='1' THEN
-							brief <= last_opc_read(15 downto 0);
+							IF opc_buf_valid='1' THEN
+								brief <= last_opc_read(15 downto 0);
+							END IF;
 						ELSE
-							brief <= data_read(15 downto 0);
+							IF beat_valid='1' THEN
+								brief <= data_read(15 downto 0);
+							END IF;
 						END IF;
 						-- MOVEC is especially sensitive to extension-word timing on real
 						-- hardware. Latch the control-register selector alongside the
 						-- extension word so movec1 never decodes a transient/stale brief.
 						IF next_micro_state = movec1 THEN
 							IF state(1)='1' THEN
-								movec_regsel <= last_opc_read(11 downto 0);
+								IF opc_buf_valid='1' THEN
+									movec_regsel <= last_opc_read(11 downto 0);
+								END IF;
 							ELSE
-								movec_regsel <= data_read(11 downto 0);
+								IF beat_valid='1' THEN
+									movec_regsel <= data_read(11 downto 0);
+								END IF;
 							END IF;
 						END IF;
 					END IF;
@@ -3399,7 +5695,8 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					-- extension word) because it hasn't been updated yet at this point
 					-- in the process (clkena_lw block updates it at line 2542).
 					-- Use data_read, matching the getbrief mechanism for state(1)='0'.
-					IF micro_state = pmove_decode AND next_micro_state = pmmu_ld_AnXn1 THEN
+					IF micro_state = pmove_decode AND next_micro_state = pmmu_ld_AnXn1 AND
+					   beat_valid='1' THEN
 						brief <= data_read(15 downto 0);
 					END IF;
 
@@ -3408,32 +5705,43 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					-- getbrief='1' in moves0 which loads brief from data_read at rising edge.
 					-- The old phase 1 code is no longer needed.
 
-					-- BUG #289 FIX: F-Line context capture must be in clkena_in block!
+					-- BUG #289 FIX: F-Line context capture must be in clkena_core block!
 					-- The clkena_lw block doesn't execute for PMOVE memory EA (memmask="100111").
 					-- By the time clkena_lw='1', brief has advanced to next instruction (NOP).
 					-- Fix: Capture fline context from same source as brief, at same time.
 					-- CRITICAL: Use next_micro_state, not micro_state! At this clock edge,
 					-- micro_state still has the OLD value. next_micro_state has the value
 					-- that micro_state will become, which is pmove_decode when getbrief fired.
-						IF next_micro_state = pmove_decode AND fline_context_valid = '0' AND getbrief = '1' THEN
-						fline_opcode_latch <= opcode;
-						-- Capture from SAME source as brief to avoid timing issues
+						IF (next_micro_state = pmove_decode OR next_micro_state = cp_decode) AND fline_context_valid = '0' AND getbrief = '1' AND
+						   ((clkena_lw='0' AND beat_valid='1') OR
+						    (clkena_lw='1' AND state(1)='1' AND opc_buf_valid='1') OR
+						    (clkena_lw='1' AND state(1)='0' AND beat_valid='1')) THEN
+							fline_opcode_latch <= opcode;
+							-- Capture from the same valid source as brief. A PMMU fault can
+							-- force-complete an extension fetch with bus garbage; accepting
+							-- it here while brief rejects it leaves a stale selector/command
+							-- live across exception entry and into the next F-line instruction.
 						IF clkena_lw='0' THEN
-							fline_brief_latch <= data_in;
+							fline_brief_latch <= lane_in(31 downto 16);
 						ELSIF state(1)='1' THEN
 							fline_brief_latch <= last_opc_read(15 downto 0);
 						ELSE
 							fline_brief_latch <= data_read(15 downto 0);
 						END IF;
-						fline_is_pmmu <= '1';
-						fline_is_fpu <= '0';
+						IF next_micro_state = cp_decode THEN      -- the coprocessor's (7d)
+							fline_is_pmmu <= '0';
+							fline_is_fpu <= '1';
+						ELSE
+							fline_is_pmmu <= '1';
+							fline_is_fpu <= '0';
+						END IF;
 						fline_has_brief <= '1';  -- PMMU instructions with memory EA have extension word
 						pmmu_ea_mode_latched <= opcode(5 downto 0);  -- BUG #302: Latch EA mode+reg bits
 						fline_context_valid <= '1';
 						fline_opcode_pc <= TG68_PC;
 					END IF;
 
-					-- BUG #355 FIX: Move PMMU/Dn mode context logic to clkena_in block!
+					-- BUG #355 FIX: Move PMMU/Dn mode context logic to clkena_core block!
 					-- This logic was in clkena_lw, but PMU memory EA modes often skip clkena_lw.
 					IF micro_state = pmove_decode THEN
 						IF fline_context_valid = '1' THEN
@@ -3468,9 +5776,9 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						pmove_dn_regnum <= pmove_dn_regnum + "001";
 					END IF;
 
-					-- BUG #356 FIX: Clear F-line context in clkena_in block!
+					-- BUG #356 FIX: Clear F-line context in clkena_core block!
 					-- Must use setendOPC from previous cycle (latched as endOPC or seen directly).
-					-- Using setendOPC directly is safe in clkena_in as it's the Combinatorial Retire signal.
+					-- Using setendOPC directly is safe in clkena_core as it's the Combinatorial Retire signal.
 					-- BUG #362 FIX: Removed pmove_dn_lo from exclusion list!
 					-- When setendOPC fires during pmove_dn_lo, the 64-bit Dn transfer IS complete
 					-- (next_micro_state=idle). Keeping fline_context_valid='1' after this caused
@@ -3497,28 +5805,77 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					   micro_state /= pmmu_ld_229_4 THEN
 						fline_context_valid <= '0';
 					END IF;
+					-- RTE of a coprocessor's frame $9 (7d B3): the dialog's
+					-- F-line context back from the frame - the operation word,
+					-- the word after it (the internal register), the address
+					-- of that word
+					IF micro_state = cp_rte THEN
+						fline_opcode_latch <= cp_rte_iw(15 downto 0);
+						fline_brief_latch <= cp_rte_iw(31 downto 16);
+						fline_opcode_pc <= cp_rte_pc + 2;
+						fline_is_pmmu <= '0';
+						fline_is_fpu <= '1';
+						fline_has_brief <= '1';
+						pmmu_ea_mode_latched <= cp_rte_iw(5 downto 0);
+						fline_context_valid <= '1';
+					ELSIF micro_state = cp_rsm THEN
+						-- ... and of a dialog's long bus fault frame (B5c)
+						fline_opcode_latch <= cp_rb_iw(15 downto 0);
+						fline_brief_latch <= cp_rb_iw(31 downto 16);
+						fline_opcode_pc <= cp_rb_opc + 2;
+						fline_is_pmmu <= '0';
+						fline_is_fpu <= '1';
+						fline_has_brief <= '1';
+						pmmu_ea_mode_latched <= cp_rb_iw(5 downto 0);
+						fline_context_valid <= '1';
+					END IF;
 
 					-- BUG #389 FIX V2: Clear exec_write_back when PMMU states retire to idle!
-					-- MOVED FROM clkena_lw BLOCK TO clkena_in BLOCK to fix hardware lockup.
+					-- MOVED FROM clkena_lw BLOCK TO clkena_core BLOCK to fix hardware lockup.
 					-- exec_write_back blocks setendOPC (line 2376: exec_write_back='0' OR state="11").
 					-- When pmove_mem_to_mmu_hi/lo retire with setstate="00" and state="10" from EA read,
 					-- exec_write_back='1' blocks setopcode, causing decodeOPC='0' on next instruction.
-					-- CRITICAL: Must execute in clkena_in block! If in clkena_lw block, it only runs
+					-- CRITICAL: Must execute in clkena_core block! If in clkena_lw block, it only runs
 					-- when memmaskmux(3)='1'. PMMU retirement may have memmaskmux(3)='0', causing
 					-- clkena_lw='0', so the clear never executes → permanent lockup on hardware.
 					IF (micro_state=pmove_mem_to_mmu_hi OR micro_state=pmove_mem_to_mmu_lo) AND
 					   next_micro_state=idle AND setstate="00" THEN
 						exec_write_back <= '0';
 					END IF;
+					-- KNOWN ISSUES 22: the pending fetch fault's word is used now -
+					-- restart the instruction, as the first-fire arm does for a
+					-- fault that fires under its consumer
+					IF ifetch_late_arm = '1' THEN
+						mmu_restart_pending <= '1';
+						mmu_restart_soft <= '1';
+						soft_dead <= '1';
+						berr_restart_pc <= exe_pc;
+					END IF;
 				END IF;
 				IF clkena_lw='1' THEN
 					-- MC68030 double bus fault: Reset stall-monitor flag each active cycle
 					pmmu_fault_was_cleared <= '0';
+					mmu_restart_restore <= '0';
 					v_pmmu_datatype := berr_pmmu_datatype;
+					v_pmmu_beat_rem := berr_pmmu_beat_rem;
 					interrupt <= setinterrupt;
 					decodeOPC <= setopcode;
 					endOPC <= setendOPC;
 					execOPC <= setexecOPC;
+					-- The data-fault sweep (2026-10-18): the restart's CCR snapshot one
+					-- edge AFTER the decode - on the decode edge itself the previous
+					-- instruction's flag write is still landing, and a page-faulted
+					-- restart rolled the CCR back past it (ADDX.L after MOVE #0,CCR:
+					-- the reference run's X added in).  The current instruction's own
+					-- first flag write lands on this edge at the earliest, so Flags
+					-- read here is the value between the two.
+					flags_shadow_take <= '0';
+					IF decodeOPC='1' THEN
+						flags_shadow_take <= '1';
+					END IF;
+					IF flags_shadow_take='1' THEN
+						flags_shadow <= Flags;
+					END IF;
 					-- BUG #400 FIX: Clear dispatched flag when PMMU fault_reg is cleared
 					-- (happens when a new translation request is issued, e.g., berr stack push)
 					if pmmu_fault = '0' then
@@ -3535,7 +5892,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 
 					if(trap_berr='0' and trap_mmu_berr='0') then
 						if pmmu_tc_en = '1' then
-							if pmmu_fault='1' and ((berr_exception_active='0' and pmmu_fault_dispatched='0') OR pmmu_fault_was_cleared='1') then
+							if pmmu_fault='1' and dib_sub_hit='0' and ((berr_exception_active='0' and pmmu_fault_dispatched='0') OR pmmu_fault_was_cleared='1') then
 								make_berr <= '1';
 								-- Mark the current PMMU fault as consumed as soon as it
 								-- requests bus-error dispatch.  The PMMU keeps fault_reg
@@ -3544,13 +5901,13 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 								-- stale fault for one cycle and trips the double-fault guard.
 								pmmu_fault_dispatched <= '1';
 							else
-								make_berr <= (berr OR make_berr OR pmmu_walker_berr);
+								make_berr <= (berr_k OR make_berr OR pmmu_walker_berr);
 							end if;
 							-- BUG #159 FIX: Track if PMMU fault is a bus error (B bit = pmmu_fault_stat(15))
 							-- Track whether the fault originated in the PMMU path or the external
 							-- bus path. On MC68030 both dispatch to vector 2, but the PMMU path
 							-- still needs its own status/stack-frame handling.
-							if (pmmu_fault = '1' and pmmu_fault_stat(15) = '1' and
+							if (pmmu_fault = '1' and dib_sub_hit = '0' and pmmu_fault_stat(15) = '1' and
 							    ((berr_exception_active='0' and pmmu_fault_dispatched='0') OR pmmu_fault_was_cleared='1')) or
 							   pmmu_walker_berr = '1' then
 								make_mmu_berr <= '1';
@@ -3558,7 +5915,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 								make_mmu_berr <= make_mmu_berr;  -- Keep previous value
 							end if;
 						else
-							make_berr <= (berr OR make_berr);  -- No PMMU faults when MMU disabled
+							make_berr <= (berr_k OR make_berr);  -- No PMMU faults when MMU disabled
 							make_mmu_berr <= '0';
 						end if;
 						-- BUG #431 FIX: Latch RW and FC at the first cycle external BERR fires.
@@ -3566,11 +5923,16 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						-- where pmmu_rw='1' and fc_internal has updated to instruction-fetch FC,
 						-- losing the data-cycle values from state="11" (when BERR actually arrived).
 						-- Capture them here while state is still "11" and values are correct.
-						if berr='1' and make_berr='0' then
+						if berr_k='1' and make_berr='0' then
 							berr_external_rw <= pmmu_rw;
 							berr_external_fc <= fc_internal;
 							berr_external_datatype <= datatype;  -- BUG #433b FIX: latch at BERR first-fire
+							berr_external_rmw <= pmmu_rmw;
 							berr_external_addr <= addr;          -- BUG #434 FIX: latch fault addr at BERR first-fire (state="11")
+							if beat_rem = 1 then berr_external_siz <= "01";      -- SIZ at the faulted beat (1.18)
+							elsif beat_rem = 2 then berr_external_siz <= "10";
+							elsif beat_rem = 3 then berr_external_siz <= "11";
+							else berr_external_siz <= "00"; end if;
 						end if;
 					else
 						-- MC68030 Double bus fault detection: bus error/fault during bus error processing
@@ -3580,12 +5942,12 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						-- exception window is a new double bus fault. A cleared dispatched bit
 						-- alone is not enough here because the PMMU can still be reporting the
 						-- original fault while the first frame write is starting.
-							if cpu(1) = '1' and (berr = '1' or (pmmu_tc_en = '1' and pmmu_fault = '1' and pmmu_fault_was_cleared = '1')) then
+							if cpu(1) = '1' and (berr_k = '1' or (pmmu_tc_en = '1' and pmmu_fault = '1' and pmmu_fault_was_cleared = '1')) then
 								cpu_halted <= '1';
 								-- synthesis translate_off
 								report "DOUBLE BUS FAULT: fault during bus error exception processing - CPU HALTED" severity warning;
 								report "HALT_CTX_A: cpu(1)=" & std_logic'image(cpu(1)) &
-								       " berr=" & std_logic'image(berr) &
+								       " berr_k=" & std_logic'image(berr_k) &
 								       " pmmu_tc_en=" & std_logic'image(pmmu_tc_en) &
 								       " pmmu_fault=" & std_logic'image(pmmu_fault) &
 								       " pmmu_fault_dispatched=" & std_logic'image(pmmu_fault_dispatched) &
@@ -3601,21 +5963,129 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					end if;
 					-- Latch PMMU access size at first-fire so later micro-state activity
 					-- cannot corrupt SSW.SIZE for the eventual bus/MMU frame.
-					if pmmu_fault='0' and make_berr='0' and trap_berr='0' and trap_mmu_berr='0' and berr_exception_active='0' then
+					if (pmmu_tc_en='0' or pmmu_fault='0') and make_berr='0' and trap_berr='0' and trap_mmu_berr='0' and berr_exception_active='0' then
 						berr_pmmu_datatype <= "10";
+						berr_pmmu_beat_rem <= 4;
 						berr_pmmu_fault_valid <= '0';
-					elsif pmmu_fault='1' and make_berr='0' and trap_berr='0' and trap_mmu_berr='0' then
-						berr_pmmu_datatype <= datatype;
-						berr_pmmu_fault_addr <= pmmu_fault_addr_out;
-						berr_pmmu_fault_fc <= pmmu_fault_fc_out;
-						berr_pmmu_fault_rw <= pmmu_fault_rw_out;
-						berr_pmmu_fault_is_insn <= pmmu_fault_is_insn_out;
-						berr_pmmu_fault_valid <= '1';
-						v_pmmu_datatype := datatype;
+						berr_pmmu_fault_from_rte_replay <= '0';
+						-- Self-clearing squash window: a restart fault that evaporates
+						-- WITHOUT dispatching (transient walker fault, retried/cleared
+						-- translation) must not leave mmu_restart_pending armed - the
+						-- stuck window silently drops every subsequent write (nWr/UDS/
+						-- LDS gated) and blocks translations (pmmu_req gated), which on
+						-- NetBSD lost the fork call's return-address push and wedged
+						-- fault_reg/berr_exception_active into a later double-fault.
+						mmu_restart_pending <= '0';
+						mmu_restart_soft <= '0';
+						soft_dead <= '0';
+					elsif pmmu_tc_en='1' and pmmu_fault='1' and dib_sub_hit='0' and make_berr='0' and trap_berr='0' and trap_mmu_berr='0' then
+						-- Preserve the first fault until its exception frame is built. A
+						-- released replay fault can be followed immediately by a fetch at
+						-- the restored PC; that request must not replace the write metadata.
+						IF berr_pmmu_fault_valid = '0' THEN
+							berr_pmmu_datatype <= datatype;
+							-- the faulted BEAT's size: a split operand's later beat carries
+							-- only the bytes still to go (UM 7.2.2, 8.2.2)
+							berr_pmmu_beat_rem <= fault_beat_rem;
+							-- Continuation PC for a LASTWRITE Format $A frame, decided at
+							-- first-fire while the faulted store is still the executing
+							-- instruction. A store's write beat can only run after every
+							-- stream word of the instruction was consumed (EA + data), so
+							-- a valid buffered word beyond insn_next_pc is the NEXT
+							-- instruction's opcode and its address is the continuation.
+							-- insn_next_pc is the counted fallback (immediate-operand
+							-- consumption is not fully counted; the buffer check
+							-- self-corrects the undercount).
+							IF opc_buf_valid='1' AND last_opc_pc > insn_next_pc THEN
+								berr_pmmu_fault_next_pc <= last_opc_pc;
+							ELSE
+								berr_pmmu_fault_next_pc <= insn_next_pc;
+							END IF;
+							IF rmc_trace_v = '1' THEN
+								berr_pmmu_fault_ia <= rmc_trace_ia;   -- an RTE's replay: the instruction it completes (KNOWN ISSUES 53)
+							ELSE
+								berr_pmmu_fault_ia <= exe_pc;
+							END IF;
+							berr_pmmu_fault_addr <= pmmu_fault_addr_out;
+							berr_pmmu_fault_fc <= pmmu_fault_fc_out;
+							berr_pmmu_fault_rw <= pmmu_fault_rw_out;
+							berr_pmmu_fault_rmw <= pmmu_rmw;
+							berr_pmmu_fault_is_insn <= pmmu_fault_is_insn_out;
+							berr_pmmu_fault_lastwrite <= pmmu_fault_lastwrite_ok;
+							IF micro_state = rte_mmu_replay THEN
+								berr_pmmu_fault_from_rte_replay <= '1';
+							ELSE
+								berr_pmmu_fault_from_rte_replay <= '0';
+							END IF;
+							berr_pmmu_fault_valid <= '1';
+							IF (pmmu_fault_is_insn_out = '0' OR insn_fetch_consumer = '1') AND
+							   pmmu_fault_lastwrite_ok = '0' AND
+							   cp_bf_now = '0' THEN   -- (not a coprocessor dialog's: it goes on from the fault, 7d B5c)
+								mmu_restart_pending <= '1';
+								mmu_restart_soft <= pmmu_fault_is_insn_out;
+								soft_dead <= pmmu_fault_is_insn_out;
+								berr_restart_pc <= exe_pc;
+							END IF;
+							v_pmmu_datatype := datatype;
+							v_pmmu_beat_rem := fault_beat_rem;
+							-- data_write_muxin includes register-forwarded MOVES writes.
+							berr_pmmu_write_data <= data_write_muxin;
+						END IF;
 					end if;
 
+					-- SE/30 (SE30_PLAN.md 5.11 item 5): an EXTERNAL bus error ending a
+					-- data READ gets the same instruction restart as a PMMU data fault.
+					-- MC68030 UM 8.2.1/8.2.3: "if the DF bit is set when the processor
+					-- reads the stack frame, it reruns the faulted data access"; the
+					-- restart model does that by re-executing the instruction from its
+					-- first word with the register file rolled back, so the frame must
+					-- carry exe_pc, not the prefetch pointer TG68_PC.  The Mac ROM's Slot
+					-- Manager relies on it: its empty-slot handler RTEs to re-run the
+					-- read of $F9FFFFFF 100 times (ROM $40804F28); stacking TG68_PC
+					-- resumed one word into the next instruction (System Error 3 on the
+					-- board).  After the no-fault clear above, which sees make_berr still
+					-- 0 on this first-fire clock.  A WRITE takes the same path (SE30_PLAN.md
+					-- KNOWN ISSUES 7): the frame's PC is "the address of the instruction in
+					-- execution when the fault occurred" (UM Table 8-6), so a handler that
+					-- completes the write (DF cleared) re-executes it with the write
+					-- dropped by the DIB substitution, and one that leaves DF set reruns
+					-- it.  Before, a write stacked the prefetch pointer and resumed one
+					-- word into the next instruction.  Locked cycles too (KNOWN ISSUES
+					-- 48): their frame's PC is the CAS/TAS itself (the handler reads the
+					-- operation word there, UM 8.2.2), DF set reruns it whole, and the
+					-- rollback undoes a register the faulted read wrote.
+					-- KNOWN LIMITATION: the re-execution repeats the instruction's earlier accesses (the
+					-- 68030 reruns only the faulted one) - see the note above the entity.
+					IF berr_k='1' AND make_berr='0' AND trap_berr='0' AND trap_mmu_berr='0' AND
+					   berr_exception_active='0' AND cp_bf_now='0' AND   -- (not a coprocessor dialog's: it goes on from the fault, 7d B5c)
+					   fc_internal(1 downto 0)="01" THEN
+						mmu_restart_pending <= '1';
+						mmu_restart_soft <= '0';
+						soft_dead <= '0';
+						berr_restart_pc <= exe_pc;
+					END IF;
+
+					-- T27 squash: a completing directPC load (RTE/RTS redirect)
+					-- discards the speculative instruction stream, so a PENDING
+					-- bus error whose first-fire flavor was an INSTRUCTION
+					-- FETCH (the parasitic fall-through prefetch at the RTE
+					-- tail) dies with it - otherwise it dispatches against the
+					-- redirect TARGET's stream (stacked PC = the new location,
+					-- +1 phantom fault). A live DATA-flavored fault blocks the
+					-- squash (the pop's own fault must still dispatch).
+					IF exec(directPC)='1' AND clkena_lw='1' AND
+						   make_berr='1' AND berr_pmmu_fault_valid='1' AND
+						   berr_pmmu_fault_is_insn='1' AND
+					   trap_berr='0' AND trap_mmu_berr='0' AND
+					   (pmmu_tc_en='0' OR pmmu_fault='0' OR
+					    pmmu_fault_is_insn_out='1') THEN
+							make_berr <= '0';
+							make_mmu_berr <= '0';
+							berr_pmmu_fault_valid <= '0';
+					END IF;
 					stop <= set_stop OR (stop AND NOT setinterrupt);
 					IF setinterrupt='1' THEN
+						soft_dead <= '0';   -- KNOWN ISSUES 23: the frame pushes are not the instruction's
 						trap_interrupt <= '0';
 						trap_trace <= '0';
 --						TG68_PC_word <= '0';
@@ -3625,6 +6095,13 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						trap_mmu_berr <= '0';  -- BUG #159: Clear MMU BERR trap
 						trap_addr_error <= '0';  -- Clear by default
 						berr_long_frame <= '0';
+						berr_trace_due <= '0';
+						IF pmmu_fault_restart_dispatch = '1' THEN
+							mmu_restart_pending <= '0';
+							mmu_restart_soft <= '0';
+							soft_dead <= '0';
+							mmu_restart_restore <= '1';
+						END IF;
 						-- BUG #393 FIX: MC68030 UM 8.1 exception priority:
 						-- Group 0 (highest): Reset, Address Error, Bus Error
 						-- Group 1: Trace, Interrupt, Illegal, Privilege
@@ -3664,10 +6141,19 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 								berr_ssw(12) <= '1';          -- RB=1
 								END IF;
 						-- BUG #400 FIX: Also check pmmu_fault directly for same-cycle dispatch
-						ELSIF make_berr='1' OR
+						ELSIF (make_berr='1' OR
 						      (pmmu_tc_en='1' AND pmmu_fault='1' AND
 						       ((berr_exception_active='0' AND pmmu_fault_dispatched='0') OR pmmu_fault_was_cleared='1') AND
-						       trap_berr='0' AND trap_mmu_berr='0') THEN
+						       trap_berr='0' AND trap_mmu_berr='0')) AND
+						      -- KNOWN ISSUES 50: a traced JMP/JSR/branch whose target's
+						      -- fetch bus-errored is traced first - a prefetch fault is
+						      -- taken only when the word is used (UM 8.1.2), the trace
+						      -- comes at the instruction's end (8.1.7); the fetch runs
+						      -- again after the trace handler's RTE (an external bus
+						      -- error's; the PMMU's fetch faults keep their path)
+						      NOT (make_berr='1' AND make_mmu_berr='0' AND pmmu_fault='0' AND berr_pmmu_fault_valid='0' AND
+						           berr_external_fc(1 downto 0)="10" AND
+						           (make_trace='1' OR (make_trace_t0='1' AND v_is_cof='1'))) THEN
 								-- MC68030 Double bus fault detection: bus error while still in berr exception window
 								-- This catches the case where the handler instruction fetch faults
 								IF (cpu(1) = '1' AND berr_exception_active = '1') THEN
@@ -3676,7 +6162,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 									report "DOUBLE BUS FAULT: bus error at handler dispatch - CPU HALTED" severity warning;
 									report "HALT_CTX_B: cpu(1)=" & std_logic'image(cpu(1)) &
 									       " make_berr=" & std_logic'image(make_berr) &
-									       " berr=" & std_logic'image(berr) &
+									       " berr_k=" & std_logic'image(berr_k) &
 									       " pmmu_tc_en=" & std_logic'image(pmmu_tc_en) &
 									       " pmmu_fault=" & std_logic'image(pmmu_fault) &
 									       " pmmu_fault_Bbit=" & std_logic'image(pmmu_fault_stat(15)) &
@@ -3694,14 +6180,39 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 									   (pmmu_fault='1' AND pmmu_fault_stat(15)='1' AND
 									    ((berr_exception_active='0' AND pmmu_fault_dispatched='0') OR pmmu_fault_was_cleared='1')) THEN
 										trap_mmu_berr <= '1';
-											-- Diagnostic/spec candidate: use the long recoverable bus-fault
-											-- frame for PMMU faults instead of guessing instruction-boundary
-											-- timing from R/W polarity.
-											berr_long_frame <= '1';
+											-- WinUAE parity (Exception_mmu030): Format $A (short,
+											-- single-write-replayable) exactly when this write is
+											-- LASTWRITE-eligible; Format $B (long) otherwise - covers
+											-- every read (Table 8-6), CAS's locked write, a
+											-- non-final MOVEM register, and instruction fetches.
+										IF berr_pmmu_fault_valid = '1' THEN
+											berr_long_frame <= NOT berr_pmmu_fault_lastwrite;
+										ELSIF pmmu_fault = '1' THEN
+											berr_long_frame <= NOT pmmu_fault_lastwrite_ok;
+											ELSE
+												berr_long_frame <= NOT berr_pmmu_fault_lastwrite;
+											END IF;
 									ELSE
 										trap_berr <= '1';  -- Use vector 2 for normal bus error
-											-- Same diagnostic candidate for external bus faults.
-											berr_long_frame <= '1';
+											-- A PMMU-originated fault lands here too whenever it isn't
+											-- classified as the "B" (bus-error) subtype - e.g. a WP or
+											-- supervisor-violation ATC hit. It still carries genuine
+											-- LASTWRITE provenance (pmmu_fault_lastwrite_ok), so give it
+											-- the same WinUAE-parity Format $A/B treatment. Only a TRUE
+											-- external (non-PMMU) bus error, where no LASTWRITE
+											-- provenance exists at all, keeps the unconditional long
+											-- frame.
+											IF pmmu_fault = '1' OR berr_pmmu_fault_valid = '1' THEN
+											IF berr_pmmu_fault_valid = '1' THEN
+												berr_long_frame <= NOT berr_pmmu_fault_lastwrite;
+											ELSIF pmmu_fault = '1' THEN
+												berr_long_frame <= NOT pmmu_fault_lastwrite_ok;
+												ELSE
+													berr_long_frame <= NOT berr_pmmu_fault_lastwrite;
+												END IF;
+											ELSE
+												berr_long_frame <= '1';
+											END IF;
 									END IF;
 								-- BUG #400 FIX: Mark pmmu_fault as dispatched to prevent false
 								-- double bus fault from stale fault_reg before new translation clears it
@@ -3709,36 +6220,117 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 									pmmu_fault_dispatched <= '1';
 								end if;
 								berr_exception_active <= '1';
-								-- MC68030/WinUAE stack the current PC in Format $A/$B
-								-- bus-fault frames.  For a Format $A LASTWRITE fault this
-								-- is the post-instruction PC; RTE replays only the saved
-								-- write and must not restart the instruction from exe_pc.
-								-- FORMAT-$B CONTINUE-PAST FIX v2 (2026-06-21): for an EXTERNAL data
-								-- bus fault (the Mac OS BERR-protected handle-validation probe), stack
-								-- the TRUE next-instruction PC = faulting-instr start + its decoded
-								-- length, and save the faulting opcode. HW ground truth (JTAG capture):
-								-- instr_boundary_pc is the PREFETCH pointer (= exe_pc + 6, a constant
-								-- 3 words ahead) so it overshoots the short probe forms; and exe_opcode
-								-- is clobbered to $4E71 by fault time. Use the pre-fault setstate="01"
-								-- latches (berr_setup_*) instead. Length from the faulting source EA:
-								--   (An)     [mode 010] = 1 word  -> +2  (movea.l (a1),a0 = $2051)
-								--   (d16,An) [mode 101] = 2 words -> +4  (move.l $38(a6),d0 = $202E)
-								-- PMMU faults keep the live TG68_PC (their rte_mmu_fix replay advances
-								-- the PC itself). Other EA modes (e.g. the absolute-EA boot RAM probe,
-								-- which recovers via jmp(A6) and never RTEs this frame) fall back to the
-								-- old instr_boundary_pc — harmless, since their stacked PC is unused.
-								IF pmmu_fault = '1' OR berr_pmmu_fault_valid = '1' OR make_mmu_berr = '1' THEN
-									berr_frame_pc <= TG68_PC;
-								ELSIF berr_setup_opcode(5 downto 3) = "101" THEN
-									berr_frame_pc <= berr_setup_exe_pc + 4;   -- (d16,An): opcode + disp word
-								ELSIF berr_setup_opcode(5 downto 3) = "010" THEN
-									berr_frame_pc <= berr_setup_exe_pc + 2;   -- (An): opcode only
-								ELSE
-									berr_frame_pc <= instr_boundary_pc;       -- fallback (non-probe forms)
+								-- Format $A/LASTWRITE frames keep the continuation PC for
+								-- saved-write replay; restartable data faults (reads,
+								-- non-final MOVEM writes) stack the instruction-start PC so
+								-- a plain RTE re-executes after the register rollback.
+								-- TG68_PC is the PREFETCH pointer: when the buffer holds
+								-- an unconsumed readahead word, the next unexecuted
+								-- instruction is at last_opc_pc = TG68_PC-2, and stacking
+								-- TG68_PC makes the post-replay resume skip one word.
+								-- KNOWN ISSUES 53: the frames that resume after their instruction
+								-- (an RTE's replay, LASTWRITE): it has ended, and a trace it owes is
+								-- completed after the handler (UM 8.1.12) - the frame's $08 bit 7,
+								-- its length in bits 6-0
+								v_trace_due := '0';
+								IF make_trace = '1' OR (make_trace_t0 = '1' AND v_is_cof = '1') THEN
+									v_trace_due := '1';
 								END IF;
-								berr_opcode_saved <= berr_setup_opcode;
-								-- Save data output buffer for berr2 (data being written at fault time)
-								berr_data_out_saved <= data_write_tmp;
+								IF berr_pmmu_fault_valid = '1' AND berr_pmmu_fault_from_rte_replay = '1' THEN
+									-- RTE restores SR/PC before retrying the saved write. A fault
+									-- during that retry belongs to the restored instruction stream.
+									berr_frame_pc <= TG68_PC;
+									berr_trace_due <= v_trace_due;
+								ELSIF micro_state = rte_mmu_replay AND pmmu_fault = '1' THEN
+									berr_frame_pc <= TG68_PC;
+									berr_trace_due <= v_trace_due;
+								ELSIF pmmu_fault_restart_live = '1' THEN
+									berr_frame_pc <= exe_pc;
+								ELSIF mmu_restart_pending = '1' THEN
+									berr_frame_pc <= berr_restart_pc;
+								ELSIF pmmu_fault_lastwrite_ok='1' AND berr_pmmu_fault_valid='1' THEN
+									-- LASTWRITE Format $A continuation PC: the instruction-end
+									-- PC latched at the fault's first-fire, when the faulted
+									-- store was still the executing instruction. Fetch-side
+									-- reconstructions (TG68_PC, last_opc_pc vs
+									-- stream_consumed_pc) skew with prefetch depth: the
+									-- 2026-07-24 hardware capture (init's jemalloc MOVE.L
+									-- D2,$38(A3) WP/COW fault) stacked PC+2, the misaligned
+									-- RTE-replay resume executed a displacement word as an
+									-- opcode and fabricated a byte write to a chimera address,
+									-- and NetBSD livelocked forever because pid 1 discards
+									-- SIGSEGV (T33/T34 in tb_mmu_wp_lastwrite_frame).
+									berr_frame_pc <= berr_pmmu_fault_next_pc;
+									berr_trace_due <= v_trace_due;
+								ELSIF pmmu_fault_lastwrite_ok='1' THEN
+									IF opc_buf_valid='1' AND last_opc_pc > insn_next_pc THEN
+										berr_frame_pc <= last_opc_pc;
+									ELSE
+										berr_frame_pc <= insn_next_pc;
+									END IF;
+									berr_trace_due <= v_trace_due;
+								ELSIF state /= "00" AND opc_buf_valid = '0' THEN
+									-- KNOWN ISSUES 29: the next opcode's prefetch faulted and is
+									-- taken in a non-fetch cycle after the instruction's decode cycle
+									-- already fetched it (a Bcc.B not taken, EXG, UNLK): the prefetch
+									-- pointer is a word past the instruction to resume (A/UX's
+									-- xload: SIGILL at $2E006, a CMPI's extension word, the page at
+									-- $2E000 not yet resident).  sim/predec_fault CASESET=isweep.
+									berr_frame_pc <= TG68_PC - 2;
+								ELSE
+									berr_frame_pc <= TG68_PC;
+								END IF;
+								-- synthesis translate_off
+								report "BERR_FRAMEPC: restart_live=" & std_logic'image(pmmu_fault_restart_live) &
+								       " pending=" & std_logic'image(mmu_restart_pending) &
+								       " lastwrite=" & std_logic'image(pmmu_fault_lastwrite_ok) &
+								       " scp=" & integer'image(conv_integer(stream_consumed_pc(15 downto 0))) &
+								       " exe_pc=" & integer'image(conv_integer(exe_pc(15 downto 0))) &
+								       " last_opc_pc=" & integer'image(conv_integer(last_opc_pc(15 downto 0))) &
+								       " tg68_pc=" & integer'image(conv_integer(TG68_PC(15 downto 0))) &
+								       " inpc=" & integer'image(conv_integer(insn_next_pc(15 downto 0))) &
+								       " ust=" & integer'image(micro_states'pos(micro_state)) &
+								       " st=" & integer'image(conv_integer(state)) &
+								       " dec=" & bit'image(decodeOPC) &
+								       " obv=" & std_logic'image(opc_buf_valid) &
+								       " faddr=" & integer'image(conv_integer(pmmu_fault_addr_out(15 downto 0))) &
+								       " faddr_hi=" & integer'image(conv_integer(pmmu_fault_addr_out(31 downto 16))) severity note;
+								-- synthesis translate_on
+								berr_opcode_saved <= exe_opcode;
+								IF exe_opcode = x"0CFC" OR exe_opcode = x"0EFC" THEN
+									-- CAS2: the operation word and its two extension words
+									-- (the stream count misses the second, KNOWN ISSUES 48)
+									berr_skip_pc <= exe_pc + 6;
+								ELSIF opc_buf_valid='1' AND last_opc_pc > insn_next_pc THEN
+									berr_skip_pc <= last_opc_pc;
+								ELSE
+									berr_skip_pc <= insn_next_pc;
+								END IF;
+								-- A coprocessor dialog's fault (7d B5c): always the long
+								-- frame (the dialog's state rides in it), its PC the
+								-- faulted fetch's address or scanPC - what RTE's PC
+								-- pop restores for the beat to go out again
+								IF micro_state = cp_bf THEN
+									berr_long_frame <= '1';
+									IF cp_bk_ss = "00" THEN
+										berr_frame_pc <= cp_bk_pc;
+									ELSE
+										berr_frame_pc <= TG68_PC;
+									END IF;
+								END IF;
+								-- Save data output buffer for berr2 (data being written at fault time).
+								-- For PMMU write faults use the presented bus data - register-sourced
+								-- writes (exec(write_reg)/MOVES forwarding) bypass data_write_tmp
+								-- entirely. Live dispatch samples data_write_muxin directly (the
+								-- faulted instruction's decode outputs are still held this cycle);
+								-- deferred dispatch uses the first-fire shadow.
+								IF berr_pmmu_fault_valid = '1' and berr_pmmu_fault_rw = '0' THEN
+									berr_data_out_saved <= berr_pmmu_write_data;
+								ELSIF pmmu_fault = '1' and pmmu_fault_rw_out = '0' THEN
+									berr_data_out_saved <= data_write_muxin;
+								ELSE
+									berr_data_out_saved <= data_write_tmp;
+								END IF;
 								berr_ssw <= (others => '0');
 								-- BUG #414/#415: Latch fault address and construct SSW
 								-- SSW layout: FC(15) FB(14) RC(13) RB(12) [11:9] DF(8) RM(7) RW(6) SIZE(5:4) [3] FC(2:0)
@@ -3747,18 +6339,24 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 									-- dispatch, or first-fire latched metadata when the
 									-- registered make_mmu_berr path fires after fault_reg
 									-- has already dropped.
-									if pmmu_fault = '1' then
+									if berr_pmmu_fault_valid = '1' then
+										berr_fault_addr <= berr_pmmu_fault_addr;
+										berr_ssw(2 downto 0) <= berr_pmmu_fault_fc;
+										berr_ssw(6) <= berr_pmmu_fault_rw;
+									elsif pmmu_fault = '1' then
 										berr_fault_addr <= pmmu_fault_addr_out;
 										berr_ssw(2 downto 0) <= pmmu_fault_fc_out;
 										berr_ssw(6) <= pmmu_fault_rw_out;
-									elsif berr_pmmu_fault_valid = '1' or make_mmu_berr = '1' then
+									elsif make_mmu_berr = '1' then
 										berr_fault_addr <= berr_pmmu_fault_addr;
 										berr_ssw(2 downto 0) <= berr_pmmu_fault_fc;
 										berr_ssw(6) <= berr_pmmu_fault_rw;
 									end if;
 									-- Pipeline bits based on instruction vs data fault
-									if (pmmu_fault = '1' and pmmu_fault_is_insn_out = '1') or
-									   (pmmu_fault = '0' and (berr_pmmu_fault_valid = '1' or make_mmu_berr = '1') and berr_pmmu_fault_is_insn = '1') then
+									if (berr_pmmu_fault_valid = '1' and berr_pmmu_fault_is_insn = '1') or
+									   (berr_pmmu_fault_valid = '0' and pmmu_fault = '1' and pmmu_fault_is_insn_out = '1') or
+									   (berr_pmmu_fault_valid = '0' and pmmu_fault = '0' and make_mmu_berr = '1' and
+									    berr_pmmu_fault_is_insn = '1') then
 										-- Instruction fetch fault: stage B (prefetch)
 										berr_ssw(15) <= '0';  -- FC=0: not stage C
 										berr_ssw(14) <= '1';  -- FB=1: stage B (prefetch) fault
@@ -3775,17 +6373,29 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 										berr_ssw(12) <= '0';
 										berr_ssw(8) <= '1';   -- DF=1
 											berr_ssw(9) <= '0';   -- Reserved on 68020/030 SSW
-										-- SIZE from datatype latched at PMMU fault first-fire
-										case v_pmmu_datatype is
-											when "00" => berr_ssw(5 downto 4) <= "01";  -- Byte
-											when "01" => berr_ssw(5 downto 4) <= "10";  -- Word
+										-- SIZE: the faulted bus cycle's, latched at first-fire - for a
+										-- split operand's later beat the bytes still to go, the DOB
+										-- right-justified (UM 8.2.2; KNOWN ISSUES 20: a long at $xxxFFE
+										-- whose second word faulted was stacked, and replayed, as a long)
+										case v_pmmu_beat_rem is
+											when 1 => berr_ssw(5 downto 4) <= "01";  -- Byte
+											when 2 => berr_ssw(5 downto 4) <= "10";  -- Word
+											when 3 => berr_ssw(5 downto 4) <= "11";  -- 3 bytes
 											when others => berr_ssw(5 downto 4) <= "00";  -- Long
 										end case;
 									end if;
 										berr_ssw(11 downto 10) <= "00";  -- Reserved
-									berr_ssw(7) <= exec_tas OR exec_cas;  -- RM: read-modify-write (TAS/CAS/CAS2)
+									-- Dispatch can occur after exec_cas/exec_tas has cleared, so
+									-- use the first-fire shadow whenever deferred metadata exists.
+									if berr_pmmu_fault_valid = '1' or
+									   (pmmu_fault = '0' and make_mmu_berr = '1') then
+										berr_ssw(7) <= berr_pmmu_fault_rmw;
+									else
+										berr_ssw(7) <= pmmu_rmw;
+									end if;
 									berr_ssw(3) <= '0';   -- Reserved
 									berr_pmmu_fault_valid <= '0';
+									berr_pmmu_fault_from_rte_replay <= '0';
 								else
 									-- External BERR: use fault-time latched state
 									berr_fault_addr <= berr_external_addr;  -- BUG #434 FIX: use addr latched at first-fire, not PC-based addr at state="00"
@@ -3811,18 +6421,19 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 										berr_ssw(8) <= '0';   -- DF=0: not data fault
 											berr_ssw(9) <= '0';   -- Reserved
 									end if;
-									case berr_external_datatype is  -- BUG #433b FIX: use value latched at BERR first-fire
-										when "00" => berr_ssw(5 downto 4) <= "01";
-										when "01" => berr_ssw(5 downto 4) <= "10";
-										when others => berr_ssw(5 downto 4) <= "00";
-									end case;
+									-- SIZE is the faulted cycle's: the bytes remaining at that beat,
+									-- latched at first-fire (1.18; was the operand's datatype)
+									berr_ssw(5 downto 4) <= berr_external_siz;
 									berr_ssw(11 downto 10) <= "00"; -- Reserved (bit 9 preserved for software-fix)
-									berr_ssw(7) <= exec_tas OR exec_cas;  -- RM: read-modify-write (TAS/CAS/CAS2)
+									berr_ssw(7) <= berr_external_rmw;
 									berr_ssw(3) <= '0';
 								end if;
 							END IF;
-						ELSIF make_trace='1' OR (make_trace_t0='1' AND v_is_cof='1') THEN
-							-- Trace (Group 1): lower priority than address error/bus error
+						ELSIF (make_trace='1' OR (make_trace_t0='1' AND v_is_cof='1')) AND cp_irq_take='0' THEN
+							-- Trace (Group 1): lower priority than address error/bus error.
+							-- Not at a coprocessor dialog's interrupt point (7d B5): the
+							-- instruction has not ended, its trace comes after it
+							-- (UM 10.5.2.5).
 							trap_trace <= '1';
 						ELSE
 							rIPL_nr <= IPL_nr;
@@ -3835,21 +6446,158 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						IPL_vec <= last_data_read(7 downto 0);    --	TH
 					END IF;	
 
-					IF state="00" THEN
+					-- Same force-completed-beat quarantine as the last_data_read
+					-- latch, now via the wrapper's true ready-ack qualifier.
+					-- opc_buf_valid tracks whether last_opc_read holds a real
+					-- word: a force-completed fetch beat leaves the PREVIOUS
+					-- (wrong-position) word in the buffer, and the boundary
+					-- retire must not consume it either.
+					IF state="00" AND beat_valid='0' THEN
+						opc_buf_valid <= '0';
+					END IF;
+					IF state="00" AND beat_valid='1' THEN
+						opc_buf_valid <= '1';
 						last_opc_read <= data_read(15 downto 0);
 						last_opc_pc <= tg68_pc;--TH
-					END IF;	
+						-- Track the address of the newest instruction-stream word the
+						-- decode has CONSUMED (as opcode, brief/extension, or immediate).
+						-- At a LASTWRITE data-fault dispatch, the prefetch buffer word at
+						-- last_opc_pc is unconsumed readahead iff its address differs from
+						-- stream_consumed_pc - in that case the continuation PC for the
+						-- Format $A frame is last_opc_pc, not the prefetch pointer TG68_PC
+						-- (stacking TG68_PC skips the buffered word after replay: NetBSD
+						-- copyout/copyinstr derail as panic: trap T_FMTERR).  Address
+						-- comparison is immune to strobe/fetch cycle coincidences that
+						-- broke the previous boolean classifier.
+					END IF;
+					IF setopcode='1' THEN
+						IF state="00" THEN
+							stream_consumed_pc <= tg68_pc;
+							insn_next_pc <= tg68_pc + 2;
+						ELSE
+							stream_consumed_pc <= last_opc_pc;
+							insn_next_pc <= last_opc_pc + 2;
+						END IF;
+					ELSIF getbrief='1' THEN
+						IF state(1)='1' THEN
+							stream_consumed_pc <= last_opc_pc;
+						ELSE
+							stream_consumed_pc <= tg68_pc;
+						END IF;
+						insn_next_pc <= insn_next_pc + 2;
+					-- d8(An,Xn) brief format: the brief word was counted at getbrief
+					-- and AnXn1 reads no stream word - its "00" cycle is the next
+					-- instruction's prefetch (KNOWN ISSUES 20: MOVE.W (A1,D0.W),(A2)+
+					-- stacked a Format $A PC one word long); stream_word_take has it
+					ELSIF full_ext_step = '1' THEN
+						-- the full format's bd and od words at once (KNOWN ISSUES 25)
+						IF stream_word_take = '1' THEN
+							stream_consumed_pc <= tg68_pc;
+						END IF;
+						insn_next_pc <= insn_next_pc + full_ext_bytes;
+					ELSIF stream_word_take = '1' THEN
+						stream_consumed_pc <= tg68_pc;
+						IF full_ext_state = '0' THEN
+							insn_next_pc <= insn_next_pc + 2;
+						END IF;
+					ELSIF state="00" AND
+					      (micro_state = pmmu_ld_nn OR micro_state = pmmu_ld_dAn1 OR
+					       micro_state = pmmu_ld_AnXn1 OR micro_state = pmmu_ld_AnXn2 OR
+					       micro_state = pmmu_ld_229_1 OR micro_state = pmmu_ld_229_2 OR
+					       micro_state = pmmu_ld_229_3 OR micro_state = pmmu_ld_229_4) THEN
+						-- PMOVE EA builders consume stream words too; keep the
+						-- continuation PC honest for a PMOVE-to-memory write fault.
+						insn_next_pc <= insn_next_pc + 2;
+					ELSIF state="00" AND micro_state = moves0 AND
+					      (opcode(5 downto 3) = "101" OR opcode(5 downto 3) = "111") THEN
+						-- MOVES (d16,An) and (xxx).W/.L: moves0's "00" cycle fetches the
+						-- displacement or the first address word itself, and the EA state
+						-- it hands to (ld_dAn1, ld_nn) runs with that fetch suppressed, so
+						-- the word was never counted: a MOVES Rn,d16(An) whose write
+						-- page-faulted resumed one word EARLY, on the displacement (the
+						-- third round's supervisor sweep, 2026-10-20).  (d8,An,Xn) is
+						-- counted by getbrief above.
+						stream_consumed_pc <= tg68_pc;
+						insn_next_pc <= insn_next_pc + 2;
+					END IF;
+					-- Arm the forced-refetch window at the completion of every
+					-- Format $B frame RTE: the buffered prefetch word at the
+					-- resume PC may be GARBAGE from the faulted fetch itself
+					-- (hardware acks the beat with open-bus echo data BEFORE
+					-- the walk resolves the fault; sim faults first, so the
+					-- contract with poisoned unmapped reads still passes).
+					-- The FBRD hardware capture proved the frame and unwind
+					-- were clean while the resume executed $1B00 echo data:
+					-- the stale word's address EQUALS the resume PC, so the
+					-- boundary consumed it without refetching.
+					-- Arm at the SECOND-TO-LAST pop (rot_cnt=2), not the last:
+					-- the boundary can retire the stale buffered word on the
+					-- very edge the final pop completes (same one-cycle-late
+					-- lesson as the ghost-fix commit at rot_cnt=2), and a
+					-- flag registered on that edge misses it. rot_cnt=1 kept
+					-- as belt-and-braces.
+					IF clkena_lw='1' AND micro_state = rte5 AND
+					   (rot_cnt = "000010" OR rot_cnt = "000001") AND
+					   rte_format_word(15 downto 12) = "1011" THEN
+						rte_b_resume_refetch <= '1';
+					END IF;
+					-- DIB SUBSTITUTION arm: a DF-cleared pure-data read frame
+					-- (the MC68030 UM 8.2.2 software-completion protocol) whose
+					-- opcode the register-commit whitelist CANNOT handle
+					-- (memory destinations, arithmetic-from-memory - MuForce
+					-- completes ANY shape, e.g. MOVE.L (A1),(A4) copying
+					-- ExecBase). The restart re-executes the instruction; the
+					-- armed one-shot injects the DIB when its read refaults.
+					IF clkena_lw='1' AND micro_state = rte5 AND rot_cnt = "000010" AND
+					   rte_format_word(15 downto 12) = "1011" AND
+					   rte_mmu_fix_armed = '1' AND
+					   rte_mmu_fix_write = '0' AND
+					   rte_mmu_fix_ssw(15) = '0' AND rte_mmu_fix_ssw(14) = '0' AND
+					   rte_mmu_fix_ssw(13) = '0' AND rte_mmu_fix_ssw(12) = '0' AND
+					   rte_mmu_fix_ssw(8) = '0' AND
+					   rte_mmu_fix_ssw(7) = '0' AND
+					   dacc_kvalid = '1' THEN
+						-- a read or a write (1.18): a write the handler completed is
+						-- not run again either (UM 8.2.1)
+						dib_sub_valid <= '1';
+						dib_sub_fresh <= '1';
+						dib_sub_rw    <= rte_mmu_fix_ssw(6);
+						dib_sub_data  <= rte_mmu_fix_input_buffer;
+					END IF;
+					-- Lifetime: the FIRST setopcode after arming is the
+					-- re-executed instruction itself entering decode (its
+					-- data read has not happened yet) - consume "fresh" and
+					-- keep the one-shot alive. The SECOND setopcode means
+					-- that instruction completed (with or without needing
+					-- the injection) - the window is over. Any dispatched
+					-- exception also ends it. NOT cleared at the hit edge:
+					-- a longword read is two word beats, both must inject.
+					-- A later access's fault ends it at once (KNOWN ISSUES 47:
+					-- its stacking and vector fetch are no ordinals to replay).
+					IF (trapmake='1' AND clkena_lw='1') OR dacc_fault='1' THEN
+						dib_sub_valid <= '0';
+						dib_sub_fresh <= '0';
+					ELSIF setopcode='1' AND clkena_lw='1' THEN
+						IF dib_sub_fresh='1' THEN
+							dib_sub_fresh <= '0';
+						ELSE
+							dib_sub_valid <= '0';
+						END IF;
+					END IF;
 					IF setopcode='1' THEN
 						trap_interrupt <= '0';
 						trap_trace <= '0';
 						TG68_PC_word <= '0';
 						trap_berr <= '0';
+						trap_mmu_berr <= '0';
 						trap_addr_error <= '0';
-						-- MC68030: Clear berr exception window when normal instruction fetches
-						-- Don't clear if trap_berr was still active (it reads the OLD value here)
-						-- or if make_berr is pending - handler fetch may have faulted
-						IF trap_berr='0' AND make_berr='0' THEN
+						rte_b_resume_refetch <= '0';
+						-- MC68030: a successful opcode fetch means bus-error exception
+						-- dispatch/stacking has completed.  Do not let the active window
+						-- leak into the handler's ordinary stack/data accesses.
+						IF make_berr='0' AND (pmmu_tc_en='0' OR pmmu_fault='0') THEN
 							berr_exception_active <= '0';
+							pmmu_fault_was_cleared <= '0';
 						END IF;
 						-- BUG #65 FIX: Do NOT clear pmove_dn_mode here!
 						-- pmove_dn_mode is now cleared ONLY when queue becomes empty (lines 1765-1766)
@@ -3887,7 +6635,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						exec_write_back <= '0';
 					ELSIF setstate="10" AND setaddrvalue='0' AND write_back='1' THEN
 						exec_write_back <= '1';
-					-- BUG #389 FIX V2: PMMU retirement clearing moved to clkena_in block (line 2584)
+					-- BUG #389 FIX V2: PMMU retirement clearing moved to clkena_core block (line 2584)
 					-- to ensure it executes regardless of memmaskmux(3) state.
 					END IF;	
 					-- BUG #391 FIX: Exempt RTE frame unwinding from set_rot_cnt idle override.
@@ -3895,7 +6643,11 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 				-- operations (shifts, mul, div). But RTE rte5 needs state="10" (memory
 				-- read) while counting down. Without the exemption, rte5 never reads
 				-- the extra frame data for Format $9/$A/$B, leaving SP wrong on return.
-				IF (state="10" AND addrvalue='0' AND write_back='1' AND setstate/="10") OR (set_rot_cnt/="000001" AND next_micro_state /= rte5 AND next_micro_state /= berr_fill) OR (stop='1' AND interrupt='0') OR set_exec(opcCHK)='1' THEN
+				IF directpc_retry_hold='1' THEN
+						-- clkena_core was released without a data ack; preserve the
+						-- current stack read until it is accepted.
+					NULL;
+				ELSIF (state="10" AND addrvalue='0' AND write_back='1' AND setstate/="10") OR (set_rot_cnt/="000001" AND next_micro_state /= rte5 AND next_micro_state /= berr_fill) OR (stop='1' AND interrupt='0') OR set_exec(opcCHK)='1' THEN
 						state <= "01";
 						memmask <= "111111";
 						addrvalue <= '0';
@@ -3919,8 +6671,17 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 							-- -- Without this check, memmask keeps resetting to "100001" every cycle,
 							-- -- preventing the shift that selects the low word for the second bus cycle.
 							-- IF memmask /= "100001" AND memmask /= "000111" AND memmask /= "011111" THEN
+							IF micro_state = rte5 AND rot_cnt = "000001" AND
+							   rte_fmt_a_replay_needed = '1' AND rte_fmt_a_ssw(5 downto 4) = "11" THEN
+								-- a Format $A replay of a 3-byte cycle: the long's last
+								-- three bytes (OP1-OP3, the DOB right-justified), as the
+								-- second beat of a 1+3 split (UM 7.2.2, 8.2.2)
+								memmask <= "100011";
+								wbmemmask <= "100011";
+							ELSE
 							 	memmask <= "100001";
 							 	wbmemmask <= "100001";
+							END IF;
 							-- END IF;
 							oddout <= '0';
 --						ELSIF set_datatype="00" AND setstate(1)='1' AND setaddrvalue='0' THEN	
@@ -3974,7 +6735,7 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					ELSIF setstate(1)='1' OR (ea_only='1' AND set(get_ea_now)='1') THEN
 						Suppress_Base <= '0';
 					END IF;
-					-- BUG #53 FIX: Extension word capture moved to clkena_in block (line 1482)
+					-- BUG #53 FIX: Extension word capture moved to clkena_core block (line 1482)
 					-- Old code removed from clkena_lw block to prevent multiple drivers
 					-- IF getbrief='1' THEN
 					-- 	IF state(1)='1' THEN
@@ -3984,7 +6745,19 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 					-- 	END IF;
 					-- END IF;
 
-						IF setopcode='1' AND berr='0' THEN
+						IF micro_state = cp_rte THEN
+							-- RTE of a coprocessor's frame $9 (7d B3): the
+							-- instruction the dialog belongs to is current again
+							opcode <= cp_rte_iw(15 downto 0);
+							exe_pc <= cp_rte_pc;
+							opcode_pc <= cp_rte_pc;
+						ELSIF micro_state = cp_rsm THEN
+							-- ... or of its long bus fault frame (B5c)
+							opcode <= cp_rb_iw(15 downto 0);
+							exe_pc <= cp_rb_opc;
+							opcode_pc <= cp_rb_opc;
+						END IF;
+						IF setopcode='1' AND berr_k='0' THEN
 							IF state="00" THEN
 								opcode <= data_read(15 downto 0);
 								exe_pc <= tg68_pc;--TH
@@ -4018,10 +6791,17 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						trace_group2_sr(5) <= '1';
 					END IF;
 					-- Configure stacked trace frame after Group 2 handler vector loaded.
-					-- The saved trace frame PC/IA is the pending handler entry. RTE from
-					-- the trace handler must resume in the original Group 2 handler.
+					-- MC68030 UM Table 8-6 (p.8-33), Format $2: the stacked PC is the next
+					-- instruction to execute - here the pending Group 2 handler entry, just
+					-- read from the vector table by trap3 (data_read). The INSTRUCTION
+					-- ADDRESS field is "the address of the instruction that caused the
+					-- exception" - for the trace exception that is the traced (trapping)
+					-- instruction, so exe_pc must KEEP its value from that instruction's
+					-- setopcode. (BUG #439's exe_pc <= data_read overwrote it when the PC
+					-- field was still sourced from exe_pc; the PC field now comes from
+					-- trap_pc_latched, so the overwrite only corrupted the IA field.)
 					IF micro_state = trace_stk_grp2 THEN
-						exe_pc <= data_read;
+						trap_pc_latched <= data_read;
 						trap_trace <= '1';
 						trap_SR <= trace_group2_sr;
 						trace_pending_group2 <= '0';
@@ -4029,6 +6809,65 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 
 					IF decodeOPC='1' OR interrupt='1' THEN
 						trap_SR <= FlagsSR;
+					END IF;
+					-- Latch the would-be frame PC while the PC adder still
+					-- holds the boundary/decode value: at every instruction
+					-- decode, at interrupt dispatch, and at group-2 trap
+					-- commit. The short-frame push mux uses this instead of
+					-- the live adder (see trap_pc_latched declaration).
+					-- Latch the boundary RESUME PC at the setinterrupt cycle:
+					-- the OLDEST UNCONSUMED stream word. Address-based
+					-- (stream_consumed_pc classifier, same rule as the $A
+					-- replay resume-skew fix): if the buffered word at
+					-- last_opc_pc has not been consumed, the resume is THERE;
+					-- otherwise the next unexecuted instruction is at the
+					-- fetch pointer. The state-based v4 mux ("state=00 ->
+					-- tg68_pc") SKIPS the buffered word when a prefetch beat
+					-- completes exactly at the interrupt boundary - on
+					-- hardware wait-states make that common, and the skipped
+					-- instruction class (a store burst missing its last
+					-- store: the never-filled trapframe PC, the pool-page
+					-- corruption, the wide-watch capture at pc=$226FE0)
+					-- follows. Sim storms validate; the adder and plain
+					-- TG68_PC variants are storm/hardware-rejected (id7/v5).
+					-- (v6 note: an address-based variant - last_opc_pc when
+					-- /= stream_consumed_pc - stacks one instruction EARLY in
+					-- pipeline-overlap cases and FAILS the IRQ storms; the
+					-- state-based rule below is the storm-validated one.)
+					IF setinterrupt='1' THEN
+						-- Trace/IRQ can dispatch on the same edge as a control
+						-- transfer retires.  For RTE/RTS/RTR/RTD the continuation
+						-- PC is the longword being popped now; for EA-to-PC flows
+						-- it is the computed target address.  last_opc_pc is the
+						-- instruction that caused the transfer, not the resume PC.
+						-- Same two-tier rule as the TG68_PC commit: a stale-poison
+						-- veto with nothing pending must not push the boundary
+						-- latch onto the state-based fallbacks (they would stack
+						-- the OLD stream PC for a dispatch landing on the pop).
+						IF exec(directPC)='1' AND clkena_lw='1' AND
+						   (((beat_valid='1' AND bus_beat_poisoned='0') AND
+						     (pmmu_tc_en='0' OR pmmu_fault='0')) OR dib_sub_hit='1' OR
+						    (beat_valid='1' AND bus_datum_dirty='0' AND
+							     (make_berr='0' OR
+							      (berr_pmmu_fault_valid='1' AND
+							       berr_pmmu_fault_is_insn='1')) AND
+						     trapmake='0' AND
+						     (pmmu_tc_en='0' OR pmmu_fault='0' OR
+						      pmmu_fault_is_insn_out='1'))) THEN
+							trap_pc_latched <= data_read;
+						ELSIF exec(ea_to_pc)='1' THEN
+							IF ea_to_pc_datum_invalid='0' THEN
+								trap_pc_latched <= addr;
+							ELSE
+								-- If dispatch coincides with the rejected redirect, stack
+								-- the faulting instruction rather than the garbage target.
+								trap_pc_latched <= exe_pc;
+							END IF;
+						ELSIF state="00" THEN
+							trap_pc_latched <= tg68_pc;
+						ELSE
+							trap_pc_latched <= last_opc_pc;
+						END IF;
 					END IF;
 					-- Once the bus-error handler reaches RTE/RTR, bus-error exception
 					-- stacking is no longer active. Leaving this sticky until a later
@@ -4112,6 +6951,22 @@ PROCESS (clk, IPL, setstate, addrvalue, state, exec_write_back, set_direct_data,
 						END IF;
 					END IF;	
 				exec(get_2ndOPC) <= set(get_2ndOPC) OR setopcode;
+
+				-- Dispatch-vs-deferred-swap collision (see the preSVmode
+				-- toggle suppression): the swap's A7<->shadow transfers land
+				-- one cycle later through THIS exec latch, so squash them at
+				-- the latch on the collision cycle. A7 stays on the kernel
+				-- stack for the dispatch; the swap re-fires after the
+				-- handler's RTE with the shadows untouched.
+				IF setexecOPC='1' AND setinterrupt='1' AND set(changeMode)='1' THEN
+					exec(changeMode) <= '0';
+					exec(to_USP) <= '0';
+					exec(from_USP) <= '0';
+					exec(to_ISP) <= '0';
+					exec(from_ISP) <= '0';
+					exec(to_MSP) <= '0';
+					exec(from_MSP) <= '0';
+				END IF;
 
 				END IF;
 			END IF;
@@ -4212,6 +7067,18 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 					dbcc_t0_suppress <= '0';
 					interrupt_mode <= '0';
 				ELSIF clkena_lw = '1' THEN
+				-- A coprocessor dialog's exception (7d B5): frame $9, or an
+				-- interrupt at cpSAVE's not-ready, is not the instruction's end -
+				-- no trace after its stacking; RTE back into the dialog takes the
+				-- trace bits of the SR it restores (the trace, if pending, comes
+				-- when the instruction ends, UM 10.5.2.5)
+				IF micro_state = cp9a OR micro_state = cp_bf OR (micro_state = cp_irq AND interrupt = '1' AND trap_interrupt = '1') THEN
+					make_trace <= '0';
+					make_trace_t0 <= '0';
+				ELSIF micro_state = cp_rte OR micro_state = cp_rsm THEN
+					make_trace <= FlagsSR(7);
+					make_trace_t0 <= FlagsSR(6) AND NOT FlagsSR(7);
+				END IF;
 				IF setopcode='1' THEN
 					-- The first instruction after RTE/STOP or a direct write to SR must
 					-- inherit the SR value being committed in this same cycle, not the
@@ -4239,6 +7106,22 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 				IF micro_state = dbcc1 AND exe_condition = '0' AND c_out(1) = '0' AND last_data_read(0) = '0' THEN
 					dbcc_t0_suppress <= '1';
 				END IF;
+				-- KNOWN ISSUES 50: a locked instruction the handler completed
+				-- (rte_rmc_skip) has ended - traced under T1 as soon as the RTE
+				-- ends (UM 8.1.7), its trace frame naming it, not the RTE
+				IF rte_rmc_skip = '1' AND FlagsSR(7) = '1' THEN
+					make_trace <= '1';
+					rmc_trace_v <= '1';
+					rmc_trace_ia <= TG68_PC;
+				ELSIF rte_fmt_a_trace = '1' THEN
+					-- KNOWN ISSUES 53: the frame's instruction owes its trace - named
+					-- in the trace frame, PC the frame's (the next instruction)
+					make_trace <= '1';
+					rmc_trace_v <= '1';
+					rmc_trace_ia <= TG68_PC - (x"000000" & '0' & rte_fmt_a_state1(6 downto 0));
+				ELSIF setopcode = '1' THEN
+					rmc_trace_v <= '0';
+				END IF;
 				IF trap_berr='1' OR trap_illegal='1' OR trap_addr_error='1' OR trap_priv='1' OR trap_1010='1' OR trap_1111='1' OR trap_mmu_config='1' OR trap_mmu_berr='1' OR trap_format_error='1' THEN
 					make_trace <= '0';
 					make_trace_t0 <= '0';
@@ -4248,10 +7131,35 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 					FlagsSR(7) <= '0';
 					FlagsSR(6) <= '0';
 				END IF;
-				IF set(changeMode)='1' THEN
+				-- Dispatch-vs-deferred-swap collision: a fault/trace/IRQ whose
+				-- dispatch decision (setinterrupt, combinational) lands on the
+				-- same boundary cycle as the RTE's deferred S->U swap
+				-- (setexecOPC requester) must keep supervisor mode - the
+				-- exception stacks with the USER SR from FlagsSR on the
+				-- kernel stack, and the swap re-fires cleanly at the first
+				-- boundary after the handler's RTE. Without this the swap
+				-- toggles S->U mid-dispatch and the frame is pushed on the
+				-- user stack -> fault-in-stacking double-fault halt (NetBSD
+				-- fork child's first user instruction on a hot fault-ATC
+				-- entry; STKD capture: correct USP/ISP shadows, halt A7=USP).
+				-- Suppression is at this CLOCKED consumption site because
+				-- gating the combinational set(changeMode) request on
+				-- setinterrupt closes a combinational loop (Quartus 332125
+				-- Selector120/process_26: setinterrupt's boundary condition
+				-- reads setstate/next_micro_state/set_exec from the decode
+				-- process). Trap-path changeMode requesters never run on
+				-- setinterrupt cycles (their decode forces setstate/="00"),
+				-- so the collision signature is exact.
+				IF set(changeMode)='1' AND NOT (setexecOPC='1' AND setinterrupt='1') THEN
 					preSVmode <= NOT preSVmode;
 					FlagsSR(5) <= NOT preSVmode;
 					fc_internal(2) <= NOT preSVmode;
+				END IF;
+				-- STOP loads SR and then suppresses the next opcode boundary. A
+				-- supervisor-to-user STOP therefore must commit SVmode here; its
+				-- existing changeMode request still performs the A7/USP exchange.
+				IF set_stop='1' THEN
+					SVmode <= data_read(13);
 				END IF;
 				IF micro_state=trap3 THEN
 					-- MC68030 UM 8.1: Clear T1 and T0 on exception entry
@@ -4260,6 +7168,21 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 					-- and a full assignment would clobber that S-bit update.
 					FlagsSR(7) <= '0';
 					FlagsSR(6) <= '0';
+					-- Deferred-swap orphan: an exception dispatching while the
+					-- RTE's (or MOVE-to-SR's) S->U swap is still pending sees
+					-- preSVmode=S so the dispatch skips changeMode - correct
+					-- for A7 (the kernel stack was never swapped away) and for
+					-- the stacked SR (the user SR was pushed), but FlagsSR(5)
+					-- is still 0 from the SR restore, so the handler would run
+					-- with a user-mode SR: its first privileged instruction
+					-- takes a privilege violation INSIDE the handler (NetBSD
+					-- fork-child boundary fetch fault -> recursive dispatch ->
+					-- ATC fault-entry cascade -> double-fault halt; T15).
+					-- Exception entry must always leave S=1.
+					IF preSVmode='1' AND FlagsSR(5)='0' THEN
+						FlagsSR(5) <= '1';
+						fc_internal(2) <= '1';
+					END IF;
 				END IF;
 				IF trap_trace='1' AND state="10" THEN
 					make_trace <= '0';
@@ -4304,7 +7227,16 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 				-- frame. Those remaining stack reads are still supervisor-data
 				-- cycles; only the following instruction/data cycles use the
 				-- restored user/supervisor mode.
-				IF cpu(1)='1' AND (
+				-- RTE only (opcode bit 2 clear): RTR shares rte1/rte2 but is
+				-- unprivileged, and pops its CCR word and PC in the data space of
+				-- its OWN privilege level - FC 1 from the USP in user mode (UM 3.6,
+				-- Table 3-14).  Found on A/UX 3.1 (SE30_PLAN.md KNOWN ISSUES 19,
+				-- 2026-10-13): with the hold applied to RTR, every user process
+				-- returning from a signal handler popped its stack with FC 5, which
+				-- the PMMU refused (the user stack is not mapped in supervisor
+				-- space): format $B frame, SSW $0165, in /etc/init's core.
+				-- sim/rtr_fc is the bench.
+				IF cpu(1)='1' AND opcode(2)='0' AND (
 				   next_micro_state = rte1 OR next_micro_state = rte2 OR
 				   next_micro_state = rte3 OR next_micro_state = rte4 OR
 				   next_micro_state = rte5 OR next_micro_state = rte6) THEN
@@ -4312,6 +7244,26 @@ PROCESS (clk, Reset, FlagsSR, last_data_read, OP2out, exec)
 				END IF;
 				IF interrupt='1' THEN
 					fc_internal(2) <= '1';
+					-- Orphan-SR at DISPATCH (not just trap3): fc_internal(2)
+					-- re-tracks FlagsSR(5) every cycle (ELSE arm above), so the
+					-- one-cycle '1' here evaporates and the berr_fill frame
+					-- pushes go out with the USER FC when the dispatch found
+					-- the deferred S->U swap still pending (preSVmode=S,
+					-- FlagsSR(5)=user). User-FC pushes walk the per-process
+					-- CRP where kernel VAs are unmapped: the push itself
+					-- faults -> genuine double-fault halt (hardware HALT
+					-- capture: saved_addr=push addr $0BAFFFFC, desc_addr=
+					-- CRP+$2C, desc=0, fc=ud1). Raising FlagsSR(5) here makes
+					-- the supervisor FC stick for the stacking and handler;
+					-- the frame still stacks the pre-exception user SR because
+					-- trap_SR latched FlagsSR at this same edge (berr8 pushes
+					-- trap_SR & Flags). Real 68030: exception processing sets
+					-- S first, THEN stacks (UM 8.1). Normal user faults are
+					-- unaffected (changeMode already raises FlagsSR(5) at
+					-- dispatch when preSVmode=0).
+					IF preSVmode='1' AND FlagsSR(5)='0' THEN
+						FlagsSR(5) <= '1';
+					END IF;
 				END IF;
 				-- BUG FIX: Revert SR high byte on RTE format error.
 				-- MC68030 UM 6.4.2: The status register value in the format error
@@ -4349,7 +7301,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		 datatype, interrupt, c_out, trapmake, rot_cnt, brief, addr, trap_trapv, last_data_in, use_VBR_Stackframe,
 		 long_start, set_datatype, sndOPC, set_exec, exec, ea_build_now, reg_QA, reg_QB, make_berr, trap_berr, last_opc_read,
 			 moves_writeback_pending, moves_active, pmmu_opcode, pmmu_brief, rte_format_word, rte_format_b_version_error,
-			 rte_fmt_a_replay_needed, rte_fmt_a_replay_size)
+			 rte_fmt_a_replay_needed, rte_fmt_a_replay_size, mmu_restart_active,
+			 cp_prim, cp_pcdone, opcode_pc, fline_opcode_latch, fline_context_valid, clkena_lw,
+			 cp_ea_ok, cp_pv, cp_len, cp_part, cp_psize, cp_psize0, cp_data, cp_half, cp_mm, cp_mmcnt, cp_read_data,
+			 cp_ss, cp_frcp, cp_badlen, cp_scc, cp_w, cp_irq_take, cp_f9, cp_nocp, cp_twait,
+			 cp_bf_now, cp_bk_st, cp_bk_ss, cp_bk_dt, cp_bk_cir, cp_bk_mem, cp_bk_off, cp_bk_wd, cp_rb, trap_mmu_berr,
+			 m851)
 	variable v_rte_format_valid : std_logic;
 	BEGIN
 		TG68_PC_brw <= '0';
@@ -4395,6 +7352,17 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		trap_priv <='0';
 		trap_1010 <='0';
 		trap_1111 <='0';
+		trap_cp <= '0';
+		trap_cpfmt <= '0';
+		trap_cptrap <= '0';
+		trap_cp9 <= '0';
+		trap_cppv <= '0';
+		cp_cir_next <= '0';
+		cp_cir_off <= "00000";
+		cp_wdata <= (others => '0');
+		cp_br_sel <= '0';
+		cp_br_disp <= (others => '0');
+		cp_mem_next <= '0';
 		trap_trap <='0';
 		trap_trapv <= '0';
 		trap_mmu_config <= '0';
@@ -4431,7 +7399,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			-- synthesis translate_on
 		END IF;
 
-		next_micro_state <= idle;
+		next_micro_state_c <= idle;
 		build_logical <= '0';
 		build_bcd <= '0';
 		skipFetch <= make_berr;
@@ -4467,12 +7435,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			-- cases. Data read faults need the long Format $B frame.
 			IF cpu(1)='1' THEN
 				IF berr_long_frame='1' THEN
-					next_micro_state <= berr_fill;
+					next_micro_state_c <= berr_fill;
 				ELSE
-					next_micro_state <= berr1;
+					next_micro_state_c <= berr1;
 				END IF;
 			ELSE
-				next_micro_state <= trap0;
+				next_micro_state_c <= trap0;
 			END IF;
 			-- BUG #401 FIX: Set setstackaddr at dispatch so RDindex_A latches A7
 			-- one cycle before the first stack write.
@@ -4489,9 +7457,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			-- MC68030: Address error uses Format $B (long bus fault, 92 bytes)
 			-- berr_fill pushes 15 zero longwords first, then berr1-berr8 push standard fields
 			IF cpu(1)='1' THEN
-				next_micro_state <= berr_fill;   -- Format $B (long bus fault frame)
+				next_micro_state_c <= berr_fill;   -- Format $B (long bus fault frame)
 			ELSE
-				next_micro_state <= trap0;   -- Format #0 for 68000/010
+				next_micro_state_c <= trap0;   -- Format #0 for 68000/010
 			END IF;
 			setstackaddr <= '1';
 			IF preSVmode='0' THEN
@@ -4506,20 +7474,22 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			-- Format #A/$B: Bus fault (MC68030), selected from the latched fault type
 			IF cpu(1)='1' AND (trap_berr='1' OR trap_mmu_berr='1') THEN
 				IF berr_long_frame='1' THEN
-					next_micro_state <= berr_fill;
+					next_micro_state_c <= berr_fill;
 				ELSE
-					next_micro_state <= berr1;
+					next_micro_state_c <= berr1;
 				END IF;
 				-- BUG #401 FIX: Set setstackaddr at dispatch (see interrupt path above)
 				setstackaddr <= '1';
 			ELSIF cpu(1)='1' AND (trap_trapv='1' OR set_Z_error='1' OR exec(trap_chk)='1' OR
-			                       set(trap_chk)='1' OR trap_mmu_config='1') THEN
-				next_micro_state <= trap00;  -- Format $2 (6-word) per MC68030 reference
+			                       set(trap_chk)='1' OR trap_mmu_config='1' OR trap_cptrap='1') THEN
+				next_micro_state_c <= trap00;  -- Format $2 (6-word) per MC68030 reference
 				-- Note: trap_trap (TRAP #n) uses Format $0 per Table 8-4 - handled by else branch
 				-- Note: trap_mmu_config and trap_format_error use Format $0, matching WinUAE's
 				-- common exception frame selection for vector 56 and format-error dispatch.
+			ELSIF cpu(1)='1' AND trap_cp9='1' THEN
+				next_micro_state_c <= cp9a;    -- a coprocessor's frame $9 (7d B3)
 			else
-				next_micro_state <= trap0;
+				next_micro_state_c <= trap0;
 			end if;
 			IF use_VBR_Stackframe='0' THEN
 				set(writePC_add) <= '1';
@@ -4533,12 +7503,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		IF micro_state=int1 OR (interrupt='1' AND trap_trace='1') THEN
 -- paste and copy form TH	---------
 			if trap_trace='1' AND cpu(1) = '1' then
-				next_micro_state <= trap00;  --TH
+				next_micro_state_c <= trap00;  --TH
+			elsif cp_f9='1' then
+				next_micro_state_c <= cp9a;    -- an interrupt inside a coprocessor dialog: frame $9 (7d B3)
 			else
-				next_micro_state <= trap0;
+				next_micro_state_c <= trap0;
 			end if;
 ------------------------------------
---			next_micro_state <= trap0;
+--			next_micro_state_c <= trap0;
 --			IF cpu(0)='0' THEN
 --				set_datatype <= "10";
 --			END IF;
@@ -4550,14 +7522,32 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 
 		-- Suppress changeMode during invalid RTE format detection (would corrupt stacks
 		-- before Format Error fires). Valid formats proceed with normal mode switching.
-		IF setexecOPC='1' AND trapmake='0' AND FlagsSR(5)/=preSVmode AND
+		-- ALSO suppress on interrupt/bus-error dispatch cycles: the RTE's deferred
+		-- S->U swap fires at the first post-RTE instruction boundary, and a fault
+		-- dispatching on that same cycle (fork child's first user instruction
+		-- hitting a fault-ATC entry - a one-cycle fault) MERGED with it: the two
+		-- set(changeMode) requests became one toggle, the S->U swap loaded
+		-- A7:=USP while the dispatch's own swap was skipped (preSVmode still read
+		-- supervisor), and the exception frame was stacked on the USER stack ->
+		-- fault-in-stacking double-fault halt (hardware: NetBSD fork return,
+		-- STKD capture: correct USP/ISP shadows, halt a7 = USP value).
+		-- Suppressing the deferred swap here keeps A7 on the kernel stack (no
+		-- swap had happened yet), stacks the frame with the USER SR from FlagsSR,
+		-- and the deferred swap re-fires after the handler's RTE.
+		-- NOTE: the same-cycle dispatch collision (fault dispatching on the
+		-- deferred-swap boundary) is suppressed at the CLOCKED consumption
+		-- site (preSVmode toggle), not here: setinterrupt's boundary condition
+		-- reads setstate/next_micro_state/set_exec from THIS process, so
+		-- gating set(changeMode) on setinterrupt closes a combinational loop
+		-- (Quartus 332125, Selector120/process_26 - see [[sta-loop-artifact]]).
+		IF setexecOPC='1' AND trapmake='0' AND interrupt='0' AND FlagsSR(5)/=preSVmode AND
 		   NOT (micro_state = rte4 AND cpu(1)='1' AND v_rte_format_valid='0') THEN
 			set(changeMode) <= '1';
 		END IF;
 
 			IF interrupt='1' AND trap_interrupt='1'THEN
 --			skipFetch <= '1';
-				next_micro_state <= int1;
+				next_micro_state_c <= int1;
 				set(update_ld) <= '1';
 				setstate <= "10";
 				-- BUG #18: Set interrupt mode for proper ISP selection (68020+)
@@ -4596,7 +7586,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						-- In this core interrupt_mode means the active supervisor A7 is on
 						-- the ISP path even if the saved M bit is stale or was changed by
 						-- handler code. Save that active A7 back to ISP before loading USP.
-						IF interrupt_mode='1' OR rte_saved_mbit='0' THEN
+						-- STOP can clear S while MSP is active. It is not an RTE
+						-- path, so use the live A7-shadow selector rather than the
+						-- stale RTE-only M-bit latch.
+						IF interrupt_mode='1' OR
+						   ((stop='1') AND a7_is_msp='0') OR
+						   ((stop='0') AND rte_saved_mbit='0') THEN
 							set(to_ISP) <= '1';   -- Active stack is ISP
 						ELSE
 							set(to_MSP) <= '1';   -- Active stack is MSP
@@ -4639,14 +7634,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			IF (exec(ea_build)='1' OR set(ea_build)='1') AND fline_context_valid='1' AND fline_is_pmmu='1' AND
 			   fline_opcode_latch(5 downto 3)="101" THEN
 				-- PMOVE with (d16,An) mode - use fline_opcode_latch for EA mode
-				next_micro_state <= ld_dAn1;
+				next_micro_state_c <= ld_dAn1;
 				-- NOTE: setstate defaults to "00" which is correct for displacement processing
 			ELSIF (exec(ea_build)='1' OR set(ea_build)='1') AND fline_context_valid='1' AND fline_is_pmmu='1' AND
 			   fline_opcode_latch(5 downto 3)="110" THEN
 				-- PMOVE with (d8,An,Xn) mode - use fline_opcode_latch for EA mode
 				-- NOTE: Do NOT set getbrief here. The brief is latched directly from
 				-- last_opc_read in the clocked process (pmmu_ld_AnXn1 brief latch).
-				next_micro_state <= ld_AnXn1;
+				next_micro_state_c <= ld_AnXn1;
 			ELSE
 			CASE opcode(5 downto 3) IS		--source
 				WHEN "010"|"011"|"100" =>						-- -(An)+
@@ -4680,28 +7675,28 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						END IF;
 					END IF;	 	
 				WHEN "101" =>				--(d16,An)
-					next_micro_state <= ld_dAn1;
+					next_micro_state_c <= ld_dAn1;
 					-- BUG #228 FIX: Do NOT set setstate="01" for PMOVE!
 					-- pmove_decode already set setstate="01" for the displacement fetch cycle.
 					-- The default setstate="00" here is correct - it allows last_data_read to
 					-- be updated with the displacement value before ld_dAn1 uses it.
 				WHEN "110" =>				--(d8,An,Xn)
-					next_micro_state <= ld_AnXn1;
+					next_micro_state_c <= ld_AnXn1;
 					getbrief <='1';
 				WHEN "111" =>
 					CASE opcode(2 downto 0) IS
 						WHEN "000" =>				--(xxxx).w
-							next_micro_state <= ld_nn;
+							next_micro_state_c <= ld_nn;
 						WHEN "001" =>				--(xxxx).l
 							set(longaktion) <= '1';
-							next_micro_state <= ld_nn;
+							next_micro_state_c <= ld_nn;
 						WHEN "010" =>				--(d16,PC)
-							next_micro_state <= ld_dAn1;
+							next_micro_state_c <= ld_dAn1;
 							set(dispouter) <= '1';
 							set_Suppress_Base <= '1';
 							set_PCbase <= '1';
 						WHEN "011" =>				--(d8,PC,Xn)
-							next_micro_state <= ld_AnXn1;
+							next_micro_state_c <= ld_AnXn1;
 							getbrief <= '1';
 							set(dispouter) <= '1';
 							set_Suppress_Base <= '1';
@@ -4740,7 +7735,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					IF opcode(7)='0' THEN
 						set_direct_data <= '1';		-- to register
 					END IF;
-					next_micro_state <= movep1;
+					next_micro_state_c <= movep1;
 				END IF;
 				IF setexecOPC='1' THEN
 					dest_hbits <='1';
@@ -4766,7 +7761,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						END IF;
 						IF opcode(8)='0' THEN
 							IF decodeOPC='1' THEN
-								next_micro_state <= nop;
+								next_micro_state_c <= nop;
 								set(get_2ndOPC) <= '1';
 								set(ea_build) <= '1';
 							END IF;
@@ -4792,11 +7787,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								IF opcode(10)='1' AND opcode(5 downto 0)="111100" THEN --CAS2
 									IF decodeOPC='1' THEN
 										set(get_2ndOPC) <= '1';
-										next_micro_state <= cas21;
+										next_micro_state_c <= cas21;
 									END IF;
 								ELSE											--CAS
 									IF decodeOPC='1' THEN
-										next_micro_state <= nop;
+										next_micro_state_c <= nop;
 										set(get_2ndOPC) <= '1';
 										set(ea_build) <= '1';
 									END IF;
@@ -4809,7 +7804,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										set(alu_exec) <= '1';
 										set(alu_setFlags) <= '1';
 										setstate <= "01";
-										next_micro_state <= cas1;
+										next_micro_state_c <= cas1;
 									END IF;
 								END IF;
 							ELSE
@@ -4822,7 +7817,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(trap_chk) <= '1';
 								datatype <= opcode(10 downto 9);
 								IF decodeOPC='1' THEN
-									next_micro_state <= nop;
+									next_micro_state_c <= nop;
 									set(get_2ndOPC) <= '1';
 									set(ea_build) <= '1';
 								END IF;
@@ -4838,7 +7833,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									IF exe_datatype/="00" THEN
 										check_aligned <='1';
 									END IF;
-									next_micro_state <= chk20;
+									next_micro_state_c <= chk20;
 								END IF;
 							ELSE
 								trap_illegal <= '1';
@@ -4867,7 +7862,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									source_areg <= '1';  -- (An), (An)+, -(An) modes use address register
 								END IF;
 								IF decodeOPC='1' THEN
-									next_micro_state <= moves0;  -- BUG #149: Go to moves0 first to set up address
+									next_micro_state_c <= moves0;  -- BUG #149: Go to moves0 first to set up address
 									getbrief <='1';
 								END IF;
 							ELSE
@@ -4943,12 +7938,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										set(eoriSR) <= set_exec(opcEOR);
 										set(oriSR) <= set_exec(opcOR);
 										setstate <= "01";
-										next_micro_state <= nopnop;
+										next_micro_state_c <= nopnop;
 									END IF;
 								END IF;
 							ELSIF opcode(7)='0' OR opcode(5 downto 0)/="111100" OR (set_exec(opcand) OR set_exec(opcor) OR set_exec(opcEor))='0' THEN
 								IF decodeOPC='1' THEN
-									next_micro_state <= andi;
+									next_micro_state_c <= andi;
 									set(get_2ndOPC) <='1';
 									set(ea_build) <= '1';
 									set_direct_data <= '1';
@@ -5033,7 +8028,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									END IF;
 								END IF;
 								setstate <= "11";
-								next_micro_state <= nop;
+								next_micro_state_c <= nop;
 								IF nextpass='0' THEN
 									set(write_reg) <= '1';
 								END IF;
@@ -5041,18 +8036,18 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									setnextpass <= '1';
 								END IF;
 							WHEN "101" =>				--(d16,An)
-								next_micro_state <= st_dAn1;
+								next_micro_state_c <= st_dAn1;
 --								getbrief <= '1';
 							WHEN "110" =>				--(d8,An,Xn)
-								next_micro_state <= st_AnXn1;
+								next_micro_state_c <= st_AnXn1;
 								getbrief <= '1';
 							WHEN "111" =>
 								CASE opcode(11 downto 9) IS
 									WHEN "000" =>				--(xxxx).w
-										next_micro_state <= st_nn;
+										next_micro_state_c <= st_nn;
 									WHEN "001" =>				--(xxxx).l
 										set(longaktion) <= '1';
-										next_micro_state <= st_nn;
+										next_micro_state_c <= st_nn;
 									WHEN OTHERS => NULL;
 								END CASE;
 							WHEN OTHERS => NULL;
@@ -5335,9 +8330,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										IF decodeOPC='1' THEN
 											set(get_2ndOPC) <='1';
 											IF opcode(5 downto 3)="010" OR opcode(5 downto 3)="011" OR opcode(5 downto 3)="100" THEN
-												next_micro_state <= movem1;
+												next_micro_state_c <= movem1;
 											ELSE
-												next_micro_state <= nop;
+												next_micro_state_c <= nop;
 												set(ea_build) <= '1';
 											END IF;
 										END IF;
@@ -5350,7 +8345,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 												ELSE
 													setstate <="10";
 												END IF;
-												next_micro_state <= movem2;
+												next_micro_state_c <= movem2;
 												set(mem_addsub) <= '1';
 											ELSE
 												setstate <="01";
@@ -5367,7 +8362,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									IF opcode(8 downto 7)="00" AND opcode(5 downto 3)/="001" AND (opcode(5 downto 2)/="1111" OR opcode(1 downto 0)="00") AND--ea An illegal mode
 									   MUL_Hardware=1 AND (opcode(6)='0' AND (MUL_Mode=1 OR (cpu(1)='1' AND MUL_Mode=2))) THEN
 										IF decodeOPC='1' THEN
-											next_micro_state <= nop;
+											next_micro_state_c <= nop;
 											set(get_2ndOPC) <= '1';
 											set(ea_build) <= '1';
 										END IF;
@@ -5382,7 +8377,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 											set(write_lowlong) <= '1';
 											IF sndOPC(10)='1' THEN
 												setstate <="01";
-												next_micro_state <= mul_end2;
+												next_micro_state_c <= mul_end2;
 											END IF;
 											set(Regwrena) <= '1';
 										END IF;
@@ -5394,7 +8389,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									   ((opcode(6)='1' AND (DIV_Mode=1 OR (cpu(1)='1' AND DIV_Mode=2))) OR
 									   (opcode(6)='0' AND (MUL_Mode=1 OR (cpu(1)='1' AND MUL_Mode=2)))) THEN
 										IF decodeOPC='1' THEN
-											next_micro_state <= nop;
+											next_micro_state_c <= nop;
 											set(get_2ndOPC) <= '1';
 											set(ea_build) <= '1';
 										END IF;
@@ -5407,9 +8402,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 											dest_2ndHbits <= '1';
 											source_2ndLbits <= '1';
 											IF opcode(6)='1' THEN
-												next_micro_state <= div1;
+												next_micro_state_c <= div1;
 											ELSE
-												next_micro_state <= mul1;
+												next_micro_state_c <= mul1;
 												set(ld_rot_cnt) <= '1';
 											END IF;
 										END IF;
@@ -5442,7 +8437,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 													set(presub) <= '1';
 													setstackaddr <='1';
 													setstate <="11";
-													next_micro_state <= nop;
+													next_micro_state_c <= nop;
 												END IF;
 												IF set(get_ea_now)='1' THEN
 													setstate <="01";
@@ -5461,7 +8456,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 											IF decodeOPC='1' THEN
 												set(linksp) <= '1';
 												set(longaktion) <= '1';
-												next_micro_state <= link1;
+												next_micro_state_c <= link1;
 												set(presub) <= '1';
 												setstackaddr <='1';
 												set(mem_addsub) <= '1';
@@ -5536,7 +8531,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 --												setstackaddr <='1';
 --												set(mem_addsub) <= '1';
 --												setstate <="11";
---												next_micro_state <= nop;
+--												next_micro_state_c <= nop;
 --											END IF;
 --											IF set(get_ea_now)='1' THEN
 --												setstate <="01";
@@ -5556,13 +8551,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									ea_only <= '1';
 									ea_build_now <= '1';
 									IF exec(ea_to_pc)='1' THEN
-										next_micro_state <= nop;
+										next_micro_state_c <= nop;
 									END IF;
 									IF nextpass='1' AND micro_state=idle AND opcode(6)='0' THEN
 										set(presub) <= '1';
 										setstackaddr <='1';
 										setstate <="11";
-										next_micro_state <= nopnop;
+										next_micro_state_c <= nopnop;
 									END IF;
 								
 									IF micro_state=ld_AnXn1 AND brief(8)='0'THEN			--JMP/JSR n(Ax,Dn)
@@ -5600,7 +8595,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										set_exec(Regwrena) <= '1';
 										set(no_Flags) <= '1';
 										IF decodeOPC='1' THEN
-											next_micro_state <= link1;
+											next_micro_state_c <= link1;
 											set(presub) <= '1';
 											setstackaddr <='1';
 											set(mem_addsub) <= '1';
@@ -5616,7 +8611,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										set(no_Flags) <= '1';
 										IF decodeOPC='1' THEN
 											setstate <= "01";
-											next_micro_state <= unlink1;
+											next_micro_state_c <= unlink1;
 											set(opcMOVE) <= '1';
 											set(Regwrena) <= '1';
 											setstackaddr <='1';
@@ -5661,8 +8656,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										
 									WHEN "1110001" =>					--nop
 									
-									WHEN "1110010" =>					--stop
-										IF SVmode='0' THEN
+										WHEN "1110010" =>					--stop
+											-- A legal supervisor STOP may load S=0 and retains
+											-- its opcode while stopped. Only a newly decoded user
+											-- STOP takes privilege violation.
+											IF SVmode='0' AND stop='0' THEN
 											trap_priv <= '1';
 											trapmake <= '1';
 										ELSE
@@ -5687,23 +8685,28 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 												ELSE
 													set(directSR) <= '1';
 												END IF;
-												next_micro_state <= rte1;
+												next_micro_state_c <= rte1;
 											END IF;
 										ELSE
 											trap_priv <= '1';
 											trapmake <= '1';
 										END IF;
 										
-									WHEN "1110100" =>  									--rtd
-										datatype <= "10";
-										IF decodeOPC='1' THEN
-											setstate <= "10";
-											set(postadd) <= '1';
-											setstackaddr <= '1';
-											set(direct_delta) <= '1';
-											set(directPC) <= '1';
-											set_direct_data <= '1';
-											next_micro_state <= rtd1;
+									WHEN "1110100" =>  									--rtd (68010+)
+										IF cpu="00" THEN
+											trap_illegal <= '1';
+											trapmake <= '1';
+										ELSE
+											datatype <= "10";
+											IF decodeOPC='1' THEN
+												setstate <= "10";
+												set(postadd) <= '1';
+												setstackaddr <= '1';
+												set(direct_delta) <= '1';
+												set(directPC) <= '1';
+												set_direct_data <= '1';
+												next_micro_state_c <= rtd1;
+											END IF;
 										END IF;
 										
 										
@@ -5715,7 +8718,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 											setstackaddr <= '1';
 											set(direct_delta) <= '1';	
 											set(directPC) <= '1';
-											next_micro_state <= nopnop;
+											next_micro_state_c <= nopnop;
 										END IF;
 										
 									WHEN "1110110" =>  									--trapv
@@ -5757,7 +8760,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 												set_exec(movec_wr) <= '1';
 											END IF;
 											IF decodeOPC='1' THEN
-												next_micro_state <= movec1;
+												next_micro_state_c <= movec1;
 												getbrief <='1';
 												-- BUG #193 FIX: Set setnextpass to ensure PC increments before brief capture
 												-- Without this, brief captures stale data from opcode fetch cycle
@@ -5780,7 +8783,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					IF opcode(7 downto 6)="11" THEN --dbcc
 						IF opcode(5 downto 3)="001" THEN --dbcc
 							IF decodeOPC='1' THEN
-								next_micro_state <= dbcc1;
+								next_micro_state_c <= dbcc1;
 								set(OP2out_one) <= '1';
 								data_is_source <= '1';
 							END IF;
@@ -5791,7 +8794,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										IF opcode(0)='1' THEN			--long
 											set(longaktion) <= '1';
 										END IF;
-										next_micro_state <= nop;
+										next_micro_state_c <= nop;
 									END IF;
 								ELSE
 									IF decodeOPC='1' THEN
@@ -5851,35 +8854,27 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				
 				IF micro_state=idle THEN
 					IF opcode(11 downto 8)="0001" THEN		--bsr
-						-- BUG FIX (LC II post-MMU bsr.w/bsr.l): set(presub) must fire in the
-						-- SAME cycle as the return-PC push write (setstate="11"). bsr.s pushes
-						-- here in idle, so presub stays in that branch. bsr.w/bsr.l defer the
-						-- push to the bsr2 state (after the displacement is fetched), so presub
-						-- moves to bsr2 too. Previously presub fired here (idle) but the bsr2
-						-- write ran without it, so the push used the branch-target EA
-						-- (TG68_PC_add) instead of -(A7): the return went to the jump target and
-						-- the real stack slot stayed unwritten, so rts later popped $0 -> derail.
+						set(presub) <= '1';
 						setstackaddr <='1';
 						IF opcode(7 downto 0)="11111111" THEN
-							next_micro_state <= bsr2;
+							next_micro_state_c <= bsr2;
 							set(longaktion) <= '1';
 						ELSIF opcode(7 downto 0)="00000000" THEN
-							next_micro_state <= bsr2;
-						ELSE
-							set(presub) <= '1';
-							next_micro_state <= bsr1;
+							next_micro_state_c <= bsr2;
+						ELSE	
+							next_micro_state_c <= bsr1;
 							setstate <= "11";
 							writePC <= '1';
 						END IF;
 					ELSE									--bra
 						IF opcode(7 downto 0)="11111111" THEN
-							next_micro_state <= bra1;
+							next_micro_state_c <= bra1;
 							set(longaktion) <= '1';
 						ELSIF opcode(7 downto 0)="00000000" THEN
-							next_micro_state <= bra1;
+							next_micro_state_c <= bra1;
 						ELSE
 							setstate <= "01";
-							next_micro_state <= bra1;
+							next_micro_state_c <= bra1;
 						END IF;
 					END IF;
 				END IF;	
@@ -5907,7 +8902,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						END IF;
 						IF (micro_state=idle AND nextpass='1') OR (opcode(5 downto 4)="00" AND decodeOPC='1') THEN
 							setstate <="01";
-							next_micro_state <= div1;
+							next_micro_state_c <= div1;
 						END IF;
 						ea_build_now <= '1';
 						IF z_error='0' AND set_V_Flag='0' THEN
@@ -5948,7 +8943,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set_exec(Regwrena) <= '1';
 							dest_hbits <= '1';
 							IF decodeOPC='1' THEN
-								next_micro_state <= nop;
+								next_micro_state_c <= nop;
 --								set_direct_data <= '1';
 								set(store_ea_packdata) <= '1';
 								set(store_ea_data) <= '1';
@@ -5956,7 +8951,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						ELSE				-- pack -(Ax),-(Ay)
 							write_back <= '1';
 							IF decodeOPC='1' THEN
-								next_micro_state <= pack1;
+								next_micro_state_c <= pack1;
 								set_direct_data <= '1';
 							END IF;
 						END IF;
@@ -6051,7 +9046,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								setstate <= "10";
 								set(update_ld) <= '1';
 								set(postadd) <= '1';
-								next_micro_state <= cmpm;
+								next_micro_state_c <= cmpm;
 							END IF;
 							set_exec(ea_data_OP1) <= '1';
 							set(addsub) <= '1';
@@ -6091,7 +9086,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							IF MUL_Hardware=0 THEN
 								setstate <="01";
 								set(ld_rot_cnt) <= '1';
-								next_micro_state <= mul1;
+								next_micro_state_c <= mul1;
 							ELSE
 								set_exec(write_lowlong) <= '1';
 								set_exec(opcMULU) <= '1';
@@ -6177,7 +9172,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							trapmake <= '1';
 						ELSE
 							IF decodeOPC='1' THEN
-								next_micro_state <= nop;
+								next_micro_state_c <= nop;
 								set(get_2ndOPC) <= '1';
 								set(ea_build) <= '1';
 							END IF;
@@ -6216,7 +9211,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(get_bfoffset) <='1';
 								setstate <= "01";
 								set(mem_addsub) <='1';
-								next_micro_state <= bf1;
+								next_micro_state_c <= bf1;
 							END IF;
 							IF setexecOPC='1' THEN
 								IF opcode(10 downto 8)="111" THEN	--BFINS
@@ -6238,7 +9233,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set_exec(Regwrena) <= '1';
 						IF decodeOPC='1' THEN
 							IF opcode(5)='1' THEN
-								next_micro_state <= rota1;
+								next_micro_state_c <= rota1;
 								set(ld_rot_cnt) <= '1';
 								setstate <= "01";
 							ELSE
@@ -6264,7 +9259,23 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                 -- BUG FIX: Must handle PMMU instructions FIRST before falling through to cpSAVE/cpRESTORE
                 -- The opcode check must be complete here, not relying on IF-ELSIF fallthrough
                 --IF cpu="11" AND opcode(11 downto 8)="0000" THEN -- F000: PMOVE
-                IF cpu(1)='1' AND opcode(11 downto 8)="0000" THEN -- F000-F0FF: All PMMU instructions
+                -- CPU020: a 68020 with no 68851.  CpID 0 has no coprocessor
+                -- to answer the initiating access, so every CpID 0 opcode
+                -- is F-line, privileged or not; only cpSAVE and cpRESTORE,
+                -- privileged in the CPU itself, are checked first.
+                -- With a 68851 (m851) the general group, F000-F03F, goes on
+                -- to the PMMU below; the rest of CpID 0 (PScc, PBcc, PSAVE
+                -- ... none of which A/UX uses) stays as above.
+                IF CPU020=1 AND opcode(11 downto 9)="000" AND
+                   NOT (m851='1' AND opcode(8 downto 6)="000") AND
+                   (SVmode='1' OR opcode(8 downto 7)/="10") THEN
+					trap_1111 <= '1';
+					trapmake <= '1';
+                ELSIF CPU020=1 AND opcode(11 downto 9)="000" AND
+                      NOT (m851='1' AND opcode(8 downto 6)="000") THEN
+					trap_priv <= '1';
+					trapmake <= '1';
+                ELSIF cpu(1)='1' AND opcode(11 downto 8)="0000" THEN -- F000-F0FF: All PMMU instructions
 					-- BUG #209 FIX: PMMU instructions require supervisor mode
 					IF SVmode='1' THEN
 						-- Fetch extension word to determine PMMU instruction type
@@ -6287,7 +9298,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									setstate <= "01";  -- Simple modes: suppress fetch (PC already at +4)
 								END IF;
 								getbrief <= '1';  -- FIX: Must load brief for PMMU instruction dispatch
-								next_micro_state <= pmove_decode;
+								next_micro_state_c <= pmove_decode;
 							END IF;
 						-- BUG #150 FIX: Removed setstate <= "01" that was added for BUG #147.
 						-- That fix broke PMOVE by preventing extension word fetch from completing.
@@ -6303,50 +9314,104 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						trap_priv <= '1';
 						trapmake <= '1';
 					END IF;
+				-- The MC68882 (CpID 1; SE30_PLAN.md 8.9.4, item 7d stage B): cpGEN
+				-- and cpBcc.W.  The second word - cpGEN's command word, cpBcc's
+				-- displacement - is fetched and latched as the PMMU's is (the
+				-- F-line context), then the dialog runs in the cp_* states.
+				-- Not privileged (030 UM 10.2.1, 10.2.2).
+				-- B3: cpScc, cpDBcc and cpTRAPcc (001; the condition word
+				-- second - Scc's EA data alterable, TRAPcc's opmode 2-4) and
+				-- cpBcc.L (011) the same way.  B5: every CpID but 0 (the
+				-- PMMU's): the MPU does not know which coprocessors exist, so
+				-- it tries the initiating access and takes the F-line if that
+				-- ends in a bus error (UM 10.5.2.8) - only ID 1 answers here.
+				ELSIF cpu(1)='1' AND opcode(11 downto 9)/="000" AND
+				      (opcode(8 downto 6)="000" OR opcode(8 downto 7)="01" OR
+				       (opcode(8 downto 6)="001" AND
+				        (opcode(5 downto 3)/="111" OR opcode(2 downto 0)="000" OR opcode(2 downto 0)="001" OR
+				         opcode(2 downto 0)="010" OR opcode(2 downto 0)="011" OR opcode(2 downto 0)="100"))) THEN
+					IF decodeOPC='1' THEN
+						IF clkena_lw='0' THEN
+							set(get_2ndOPC) <= '1';
+							setstate <= "00";
+						ELSE
+							set(get_2ndOPC) <= '1';
+							setstate <= "01";          -- the second word is the last fetched now
+							getbrief <= '1';
+							next_micro_state_c <= cp_decode;
+						END IF;
+					END IF;
 				--ELSIF cpu="11" AND opcode(8 downto 6)="100" THEN --cpSAVE
-				ELSIF cpu(1)='1' AND opcode(8 downto 6)="100" THEN --cpSAVE
-					-- cpSAVE valid EA modes: control alterable or predecrement
-					-- Valid: (An), -(An), (d16,An), (d8,An,Xn), (xxx).W, (xxx).L
-					-- Invalid: Dn, An, (An)+, #imm, (d16,PC), (d8,PC,Xn)
-					IF opcode(5 downto 4)/="00" AND opcode(5 downto 3)/="011" AND
-					   (opcode(5 downto 3)/="111" OR opcode(2 downto 1)="00") THEN
-						-- Valid EA mode for cpSAVE - this is a PRIVILEGED instruction
-						IF SVmode='1' THEN
-							-- Supervisor mode without FPU: F-line exception
+					ELSIF cpu(1)='1' AND opcode(8 downto 6)="100" THEN --cpSAVE
+						-- cpSAVE valid EA modes: control alterable or predecrement
+						-- Valid: (An), -(An), (d16,An), (d8,An,Xn), (xxx).W, (xxx).L
+						-- Invalid: Dn, An, (An)+, #imm, (d16,PC), (d8,PC,Xn)
+						-- MC68030 UM 6.6: privilege checking precedes EA validation.
+						IF SVmode='0' THEN
+							trap_priv <= '1';
+							trapmake <= '1';
+						ELSIF opcode(5 downto 4)/="00" AND opcode(5 downto 3)/="011" AND
+						      (opcode(5 downto 3)/="111" OR opcode(2 downto 1)="00") AND
+						      opcode(11 downto 9)/="000" THEN
+							-- The MC68882's (7d stage B4): the word after the
+							-- operation word - the first extension word, or the
+							-- next instruction's if there is none - is fetched and
+							-- latched as cpGEN's is, then the dialog (cp_decode).
+							IF decodeOPC='1' THEN
+								IF clkena_lw='0' THEN
+									set(get_2ndOPC) <= '1';
+									setstate <= "00";
+								ELSE
+									set(get_2ndOPC) <= '1';
+									setstate <= "01";
+									getbrief <= '1';
+									next_micro_state_c <= cp_decode;
+								END IF;
+							END IF;
+						ELSIF opcode(5 downto 4)/="00" AND opcode(5 downto 3)/="011" AND
+						      (opcode(5 downto 3)/="111" OR opcode(2 downto 1)="00") THEN
+							-- No external coprocessor: supervisor cpSAVE is F-line.
 							trap_1111 <= '1';
 							trapmake <= '1';
 						ELSE
-							-- User mode: privilege violation (cpSAVE is privileged)
-							trap_priv <= '1';
+							-- Invalid supervisor EA is also F-line.
+							trap_1111 <= '1';
 							trapmake <= '1';
-						END IF;
-					ELSE
-						-- Invalid EA mode: F-line exception regardless of mode
-						trap_1111 <= '1';
-						trapmake <= '1';
 					END IF;
 				--ELSIF cpu="11" AND opcode(8 downto 6)="101" THEN --cpRESTORE
 				ELSIF cpu(1)='1' AND opcode(8 downto 6)="101" THEN --cpRESTORE
-					-- cpRESTORE valid EA modes: control or postincrement
-					-- Valid: (An), (An)+, (d16,An), (d8,An,Xn), (xxx).W, (xxx).L, (d16,PC), (d8,PC,Xn)
-					-- Invalid: Dn, An, -(An), #imm
-					-- Mode 111 valid: reg 0-3 only (absolute and PC-relative, NOT #imm which is reg 4)
-					IF opcode(5 downto 4)/="00" AND opcode(5 downto 3)/="100" AND
-					   (opcode(5 downto 3)/="111" OR opcode(2)='0') THEN
-						-- Valid EA mode for cpRESTORE - this is a PRIVILEGED instruction
-						IF SVmode='1' THEN
-							-- Supervisor mode without FPU: F-line exception
+						-- cpRESTORE valid EA modes: control or postincrement
+						-- Valid: (An), (An)+, (d16,An), (d8,An,Xn), (xxx).W, (xxx).L, (d16,PC), (d8,PC,Xn)
+						-- Invalid: Dn, An, -(An), #imm
+						-- Mode 111 valid: reg 0-3 only (absolute and PC-relative, NOT #imm which is reg 4)
+						-- MC68030 UM 6.5: privilege checking precedes EA validation.
+						IF SVmode='0' THEN
+							trap_priv <= '1';
+							trapmake <= '1';
+						ELSIF opcode(5 downto 4)/="00" AND opcode(5 downto 3)/="100" AND
+						      (opcode(5 downto 3)/="111" OR opcode(2)='0') AND
+						      opcode(11 downto 9)/="000" THEN
+							-- The MC68882's (B4), as cpSAVE's above
+							IF decodeOPC='1' THEN
+								IF clkena_lw='0' THEN
+									set(get_2ndOPC) <= '1';
+									setstate <= "00";
+								ELSE
+									set(get_2ndOPC) <= '1';
+									setstate <= "01";
+									getbrief <= '1';
+									next_micro_state_c <= cp_decode;
+								END IF;
+							END IF;
+						ELSIF opcode(5 downto 4)/="00" AND opcode(5 downto 3)/="100" AND
+						      (opcode(5 downto 3)/="111" OR opcode(2)='0') THEN
+							-- No external coprocessor: supervisor cpRESTORE is F-line.
 							trap_1111 <= '1';
 							trapmake <= '1';
 						ELSE
-							-- User mode: privilege violation (cpRESTORE is privileged)
-							trap_priv <= '1';
+							-- Invalid supervisor EA is also F-line.
+							trap_1111 <= '1';
 							trapmake <= '1';
-						END IF;
-					ELSE
-						-- Invalid EA mode: F-line exception regardless of mode
-						trap_1111 <= '1';
-						trapmake <= '1';
 					END IF;
 				ELSE
 					-- Generic missing-coprocessor F-line forms use vector 11.
@@ -6396,7 +9461,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "10";
 					set(update_ld) <= '1';
 					set(presub) <= '1';
-					next_micro_state <= op_AxAy;
+					next_micro_state_c <= op_AxAy;
 					dest_areg <= '1';				--???
 				END IF;
 			ELSE
@@ -6414,7 +9479,25 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				writePC <= '1';
 			END IF;			
 		END IF;	
-		
+
+		IF mmu_restart_active='1' THEN
+			-- MMU RESTART squash: results computed from the aborted access's
+			-- garbage data must not raise competing Group-2 traps or redirect
+			-- the PC; the whole instruction re-executes after rollback.
+			trap_trapv <= '0';
+			set_Z_error <= '0';
+			set(trap_chk) <= '0';
+			set_exec(opcCHK) <= '0';
+			-- The bus-error dispatch itself must stay live: instruction-space
+			-- (extension-word) restart faults dispatch through trapmake, and
+			-- clearing it unconditionally deadlocks the fault (no dispatch,
+			-- pending window frozen).
+			IF make_berr='0' AND trap_berr='0' AND trap_mmu_berr='0' THEN
+				trapmake <= '0';
+				writePC <= '0';
+			END IF;
+		END IF;
+
 -----------------------------------------------------------------------------
 -- execute microcode
 -----------------------------------------------------------------------------
@@ -6460,7 +9543,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				-- refactor (Phase 3), which will naturally eliminate several of the
 				-- confounding timing interactions.
 				-- synthesis translate_on
-				-- BUG #228: Flag management moved to clkena_in block (see above line ~1953)
+				-- BUG #228: Flag management moved to clkena_core block (see above line ~1953)
 				-- BUG #154 FIX: Acknowledge MMU config error when trap is taken
 				-- This clears mmu_config_error in PMMU to prevent infinite exception loop
 				if trap_mmu_config='1' and trapd='0' then
@@ -6495,7 +9578,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				-- BUG #387 DEBUG: Trace pmmu_ld_nn state at clkena_lw time
 				if micro_state = pmmu_ld_nn and fline_context_valid = '1' and
 				   fline_opcode_latch(15 downto 12)="1111" and
-				   fline_opcode_latch(5 downto 3)="111" and fline_opcode_latch(2 downto 0)="001" then
+				   fline_opcode_latch(5 downto 3)="111" and
+				   (fline_opcode_latch(2 downto 0)="001" or fline_opcode_latch(2 downto 0)="100") then
 					if nextpass = '0' then
 						report "BUG387_LW: nextpass=0 last_opc_read=" & integer'image(conv_integer(last_opc_read)) & " data_read=" & integer'image(conv_integer(data_read(15 downto 0))) severity note;
 						pmove_disp_latched <= last_opc_read & data_read(15 downto 0);
@@ -6517,7 +9601,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setnextpass <= '0';
 						setstate <= "01";  -- BUG #322: Prevent fetch, preserve absolute address
 						ea_only <= '1';
-						next_micro_state <= moves1;
+						next_micro_state_c <= moves1;
 					ELSE
 						-- Normal CPU instruction: set setnextpass for standard EA processing
 						setnextpass <= '1';
@@ -6526,7 +9610,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				WHEN st_nn =>		-- =>(nnnn).w/l
 					setstate <= "11";
 					set(addrlong) <= '1';
-					next_micro_state <= nop;
+					next_micro_state_c <= nop;
 					
 				WHEN ld_dAn1 =>		-- d(An)=>, --d(PC)=> CPU ONLY (PMMU uses pmmu_ld_dAn1)
 					set(get_ea_now) <='1';
@@ -6537,7 +9621,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setnextpass <= '0';
 						setstate <= "01";
 						ea_only <= '1';
-						next_micro_state <= moves1;
+						next_micro_state_c <= moves1;
 					END IF;
 						
 					WHEN ld_AnXn1 =>		-- d(An,Xn)=>, --d(PC,Xn)=>
@@ -6546,7 +9630,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setdispbyte <= '1';
 						setstate <= "01";
 						set(briefext) <= '1';
-						next_micro_state <= ld_AnXn2;
+						next_micro_state_c <= ld_AnXn2;
 					ELSE	
 						IF brief(7)='1'THEN		--suppress Base
 							set_suppress_base <= '1';
@@ -6560,7 +9644,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(longaktion) <= '1'; --LONG Base Displacement
 							END IF;
 						END IF;
-						next_micro_state <= ld_229_1;
+						next_micro_state_c <= ld_229_1;
 					END IF;
 					
 				WHEN ld_AnXn2 =>		-- CPU ONLY (PMMU uses pmmu_ld_AnXn2)
@@ -6573,7 +9657,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setnextpass <= '0';
 						setstate <= "01";
 						ea_only <= '1';
-						next_micro_state <= moves1;
+						next_micro_state_c <= moves1;
 					END IF;
 
 -------------------------------------------------------------------------------------
@@ -6586,9 +9670,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(briefext) <= '1';
 						setstate <= "01";
 						IF brief(1 downto 0)="00" THEN
-							next_micro_state <= ld_AnXn2;
+							next_micro_state_c <= ld_AnXn2;
 						ELSE
-							next_micro_state <= ld_229_2;
+							next_micro_state_c <= ld_229_2;
 						END IF;
 					ELSE
 						IF brief(1 downto 0)="00" THEN
@@ -6600,13 +9684,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								setnextpass <= '0';
 								setstate <= "01";
 								ea_only <= '1';
-								next_micro_state <= moves1;
+								next_micro_state_c <= moves1;
 							END IF;
 						ELSE
 							setstate <= "10";
 							setaddrvalue <= '1';
 							set(longaktion) <= '1';
-							next_micro_state <= ld_229_3;
+							next_micro_state_c <= ld_229_3;
 						END IF;
 					END IF;
 
@@ -6615,7 +9699,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "10";
 					setaddrvalue <= '1';
 					set(longaktion) <= '1';
-					next_micro_state <= ld_229_3;
+					next_micro_state_c <= ld_229_3;
 				
 				WHEN ld_229_3 =>		-- (bd,An,Xn)=>, --(bd,PC,Xn)=>
 					set_suppress_base <= '1';
@@ -6627,7 +9711,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(longaktion) <= '1'; --LONG Outer Displacement
 						END IF;
 					END IF;
-					next_micro_state <= ld_229_4;
+					next_micro_state_c <= ld_229_4;
 				
 				WHEN ld_229_4 =>		-- (bd,An,Xn)=>, --(bd,PC,Xn)=>
 					IF brief(1)='1' THEN  -- Outer Displacement
@@ -6636,7 +9720,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					IF brief(6)='0' AND brief(2)='1' THEN --Postindex
 						set(briefext) <= '1';
 						setstate <= "01";
-						next_micro_state <= ld_AnXn2;
+						next_micro_state_c <= ld_AnXn2;
 					ELSE
 						set(get_ea_now) <='1';
 						setnextpass <= '1';
@@ -6649,7 +9733,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							setnextpass <= '0';
 							setstate <= "01";
 							ea_only <= '1';
-							next_micro_state <= moves1;
+							next_micro_state_c <= moves1;
 						END IF;
 					END IF;
 
@@ -6665,11 +9749,22 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					-- through set(longaktion) at line 3202, corrupting memmask to "100001".
 					-- This causes extra bus cycles with clkena_lw='0' where PC advances without
 					-- progress, overrunning the next instruction by 4 bytes.
-					IF nextpass='0' AND fline_opcode_latch(2 downto 0)="001" THEN
+					IF nextpass='0' AND (fline_opcode_latch(2 downto 0)="001" OR fline_opcode_latch(2 downto 0)="100") THEN
 						-- First word of .L address fetched, stay in pmmu_ld_nn for second word
 						setstate <= "00";  -- Allow fetch of second word
 						setnextpass <= '1';
-						next_micro_state <= pmmu_ld_nn;
+						next_micro_state_c <= pmmu_ld_nn;
+					ELSIF fline_opcode_latch(2 downto 0)="100" THEN
+						-- The 68851's PMOVE #imm,TC: both data words are in
+						-- pmove_disp_latched, which pmmu_src_data routes to TC
+						-- (the decode allowed #imm for TC only).  No bus cycle.
+						-- It retires through pmmu_dn_read_wait: ending here, where
+						-- the F-line context is held, would leave it valid for the
+						-- next PMMU instruction.
+						set_exec(pmmu_wr) <= '1';
+						setnextpass <= '0';
+						setstate <= "01";
+						next_micro_state_c <= pmmu_dn_read_wait;
 					ELSE
 						-- Second word of .L or single word of .W fetched, proceed to EA
 						set(get_ea_now) <='1';
@@ -6680,16 +9775,16 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(OP1addr) <= '1';
 							setstate <= "01";
 							IF pmmu_brief(15 downto 13) = "100" THEN
-								next_micro_state <= ptest1;
+								next_micro_state_c <= ptest1;
 							ELSIF pmmu_brief(12 downto 10) = "000" THEN
-								next_micro_state <= pload1;
+								next_micro_state_c <= pload1;
 							ELSE
-								next_micro_state <= pflush1;
+								next_micro_state_c <= pflush1;
 							END IF;
 						ELSIF pmmu_brief(9)='1' THEN
 							-- MMU->mem direction (read from MMU, write to memory)
 							setstate <= "01";
-							next_micro_state <= pmove_mmu_to_mem_hi;
+							next_micro_state_c <= pmove_mmu_to_mem_hi;
 						ELSE
 							-- mem->MMU direction (read from memory, write to MMU)
 							setstate <= "10";  -- Memory read at computed EA
@@ -6699,7 +9794,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								datatype <= "10";  -- Longword (32-bit) for TC/TT0/TT1/CRP/SRP
 							END IF;
 							set(longaktion) <= '1';  -- BUG #395 FIX: Required for 32-bit read!
-							next_micro_state <= pmove_mem_to_mmu_hi;
+							next_micro_state_c <= pmove_mem_to_mmu_hi;
 						END IF;
 					END IF;
 
@@ -6716,16 +9811,16 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(OP1addr) <= '1';
 						setstate <= "01";
 						IF pmmu_brief(15 downto 13) = "100" THEN
-							next_micro_state <= ptest1;
+							next_micro_state_c <= ptest1;
 						ELSIF pmmu_brief(12 downto 10) = "000" THEN
-							next_micro_state <= pload1;
+							next_micro_state_c <= pload1;
 						ELSE
-							next_micro_state <= pflush1;
+							next_micro_state_c <= pflush1;
 						END IF;
 					ELSIF pmmu_brief(9)='1' THEN
 						-- MMU->mem direction
 						setstate <= "01";
-						next_micro_state <= pmove_mmu_to_mem_hi;
+						next_micro_state_c <= pmove_mmu_to_mem_hi;
 					ELSE
 						-- mem->MMU direction
 						set(OP1addr) <= '1';  -- Latch EA (base+disp) while setdisp active
@@ -6736,7 +9831,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							datatype <= "10";  -- Longword (32-bit) for TC/TT0/TT1/CRP/SRP
 							set(longaktion) <= '1';  -- Required for 32-bit read
 						END IF;
-						next_micro_state <= pmove_mem_to_mmu_hi;
+						next_micro_state_c <= pmove_mem_to_mmu_hi;
 					END IF;
 
 				WHEN pmmu_ld_AnXn1 =>		-- PMMU (d8,An,Xn) first phase
@@ -6747,7 +9842,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setdispbyte <= '1';
 						setstate <= "01";
 						set(briefext) <= '1';
-						next_micro_state <= pmmu_ld_AnXn2;
+						next_micro_state_c <= pmmu_ld_AnXn2;
 					ELSE
 						-- Full format - route to pmmu_ld_229_1
 						IF brief(7)='1'THEN		-- suppress Base
@@ -6762,7 +9857,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(longaktion) <= '1'; -- LONG Base Displacement
 							END IF;
 						END IF;
-						next_micro_state <= pmmu_ld_229_1;
+						next_micro_state_c <= pmmu_ld_229_1;
 					END IF;
 
 				WHEN pmmu_ld_AnXn2 =>		-- PMMU (d8,An,Xn) second phase
@@ -6774,16 +9869,16 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(OP1addr) <= '1';
 						setstate <= "01";
 						IF pmmu_brief(15 downto 13) = "100" THEN
-							next_micro_state <= ptest1;
+							next_micro_state_c <= ptest1;
 						ELSIF pmmu_brief(12 downto 10) = "000" THEN
-							next_micro_state <= pload1;
+							next_micro_state_c <= pload1;
 						ELSE
-							next_micro_state <= pflush1;
+							next_micro_state_c <= pflush1;
 						END IF;
 					ELSIF pmmu_brief(9)='1' THEN
 						-- MMU->mem direction
 						setstate <= "01";
-						next_micro_state <= pmove_mmu_to_mem_hi;
+						next_micro_state_c <= pmove_mmu_to_mem_hi;
 					ELSE
 						-- mem->MMU direction
 						setstate <= "10";  -- Memory read at computed EA
@@ -6793,7 +9888,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							datatype <= "10";  -- Longword (32-bit) for TC/TT0/TT1/CRP/SRP
 							set(longaktion) <= '1';  -- BUG #395 FIX: Required for 32-bit read!
 						END IF;
-						next_micro_state <= pmove_mem_to_mmu_hi;
+						next_micro_state_c <= pmove_mem_to_mmu_hi;
 					END IF;
 
 				WHEN pmmu_ld_229_1 =>		-- PMMU full-format indexed (bd,An,Xn) phase 1
@@ -6804,9 +9899,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(briefext) <= '1';
 						setstate <= "01";
 						IF brief(1 downto 0)="00" THEN
-							next_micro_state <= pmmu_ld_AnXn2;
+							next_micro_state_c <= pmmu_ld_AnXn2;
 						ELSE
-							next_micro_state <= pmmu_ld_229_2;
+							next_micro_state_c <= pmmu_ld_229_2;
 						END IF;
 					ELSE
 						IF brief(1 downto 0)="00" THEN
@@ -6817,15 +9912,15 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(OP1addr) <= '1';
 								setstate <= "01";
 								IF pmmu_brief(15 downto 13) = "100" THEN
-									next_micro_state <= ptest1;
+									next_micro_state_c <= ptest1;
 								ELSIF pmmu_brief(12 downto 10) = "000" THEN
-									next_micro_state <= pload1;
+									next_micro_state_c <= pload1;
 								ELSE
-									next_micro_state <= pflush1;
+									next_micro_state_c <= pflush1;
 								END IF;
 							ELSIF pmmu_brief(9)='1' THEN
 								setstate <= "01";
-								next_micro_state <= pmove_mmu_to_mem_hi;
+								next_micro_state_c <= pmove_mmu_to_mem_hi;
 							ELSE
 								setstate <= "10";  -- Memory read at computed EA
 								IF pmmu_brief(14 downto 10) = "11000" THEN
@@ -6834,13 +9929,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 									datatype <= "10";  -- Longword (32-bit) for TC/TT0/TT1/CRP/SRP
 								set(longaktion) <= '1';  -- BUG #395 FIX: Required for 32-bit read!
 								END IF;
-								next_micro_state <= pmove_mem_to_mmu_hi;
+								next_micro_state_c <= pmove_mem_to_mmu_hi;
 							END IF;
 						ELSE
 							setstate <= "10";
 							setaddrvalue <= '1';
 							set(longaktion) <= '1';
-							next_micro_state <= pmmu_ld_229_3;
+							next_micro_state_c <= pmmu_ld_229_3;
 						END IF;
 					END IF;
 
@@ -6849,7 +9944,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "10";
 					setaddrvalue <= '1';
 					set(longaktion) <= '1';
-					next_micro_state <= pmmu_ld_229_3;
+					next_micro_state_c <= pmmu_ld_229_3;
 
 				WHEN pmmu_ld_229_3 =>		-- PMMU full-format indexed (bd,An,Xn) phase 3
 					set_suppress_base <= '1';
@@ -6861,7 +9956,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(longaktion) <= '1'; -- LONG Outer Displacement
 						END IF;
 					END IF;
-					next_micro_state <= pmmu_ld_229_4;
+					next_micro_state_c <= pmmu_ld_229_4;
 
 				WHEN pmmu_ld_229_4 =>		-- PMMU full-format indexed (bd,An,Xn) phase 4
 					IF brief(1)='1' THEN  -- Outer Displacement
@@ -6870,7 +9965,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					IF brief(6)='0' AND brief(2)='1' THEN -- Postindex
 						set(briefext) <= '1';
 						setstate <= "01";
-						next_micro_state <= pmmu_ld_AnXn2;
+						next_micro_state_c <= pmmu_ld_AnXn2;
 					ELSE
 						set(get_ea_now) <='1';
 						setnextpass <= '0';  -- Always clear for PMMU
@@ -6879,15 +9974,15 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(OP1addr) <= '1';
 							setstate <= "01";
 							IF pmmu_brief(15 downto 13) = "100" THEN
-								next_micro_state <= ptest1;
+								next_micro_state_c <= ptest1;
 							ELSIF pmmu_brief(12 downto 10) = "000" THEN
-								next_micro_state <= pload1;
+								next_micro_state_c <= pload1;
 							ELSE
-								next_micro_state <= pflush1;
+								next_micro_state_c <= pflush1;
 							END IF;
 						ELSIF pmmu_brief(9)='1' THEN
 							setstate <= "01";
-							next_micro_state <= pmove_mmu_to_mem_hi;
+							next_micro_state_c <= pmove_mmu_to_mem_hi;
 						ELSE
 							setstate <= "10";  -- Memory read at computed EA
 							IF pmmu_brief(14 downto 10) = "11000" THEN
@@ -6896,7 +9991,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(longaktion) <= '1';  -- BUG #395 FIX: Required for 32-bit read!
 								datatype <= "10";  -- Longword (32-bit) for TC/TT0/TT1/CRP/SRP
 							END IF;
-							next_micro_state <= pmove_mem_to_mmu_hi;
+							next_micro_state_c <= pmove_mem_to_mmu_hi;
 						END IF;
 					END IF;
 
@@ -6904,7 +9999,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 				WHEN st_dAn1 =>		-- =>d(An)
 					setstate <= "11";
 					setdisp <= '1';		--word
-					next_micro_state <= nop;
+					next_micro_state_c <= nop;
 					
 				WHEN st_AnXn1 =>		-- =>d(An,Xn)
 					IF brief(8)='0' OR extAddr_Mode=0 OR (cpu(1)='0' AND extAddr_Mode=2) THEN
@@ -6912,7 +10007,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setdispbyte <= '1';
 						setstate <= "01";
 						set(briefext) <= '1';
-						next_micro_state <= st_AnXn2;
+						next_micro_state_c <= st_AnXn2;
 					ELSE	
 						IF brief(7)='1'THEN		--suppress Base
 							set_suppress_base <= '1';
@@ -6926,14 +10021,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(longaktion) <= '1'; --LONG Base Displacement
 							END IF;
 						END IF;
-						next_micro_state <= st_229_1;
+						next_micro_state_c <= st_229_1;
 					END IF;
 					
 				WHEN st_AnXn2 =>
 					setstate <= "11";
 					setdisp <= '1';		--brief	
 					set(hold_dwr) <= '1';
-					next_micro_state <= nop;
+					next_micro_state_c <= nop;
 					
 -------------------------------------------------------------------------------------					
 					
@@ -6945,19 +10040,19 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(briefext) <= '1';
 						setstate <= "01";
 						IF brief(1 downto 0)="00" THEN
-							next_micro_state <= st_AnXn2;
+							next_micro_state_c <= st_AnXn2;
 						ELSE	
-							next_micro_state <= st_229_2;
+							next_micro_state_c <= st_229_2;
 						END IF;	
 					ELSE
 						IF brief(1 downto 0)="00" THEN
 							setstate <= "11";
-							next_micro_state <= nop;
+							next_micro_state_c <= nop;
 						ELSE
 							set(hold_dwr) <= '1';
 							setstate <= "10";
 							set(longaktion) <= '1';
-							next_micro_state <= st_229_3;
+							next_micro_state_c <= st_229_3;
 						END IF;
 					END IF;
 					
@@ -6966,7 +10061,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(hold_dwr) <= '1';
 					setstate <= "10";
 					set(longaktion) <= '1';
-					next_micro_state <= st_229_3;
+					next_micro_state_c <= st_229_3;
 				
 				WHEN st_229_3 =>		-- (bd,An,Xn)=>, --(bd,PC,Xn)=>
 					set(hold_dwr) <= '1';
@@ -6979,7 +10074,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(longaktion) <= '1'; --LONG Outer Displacement
 						END IF;
 					END IF;
-					next_micro_state <= st_229_4;
+					next_micro_state_c <= st_229_4;
 				
 				WHEN st_229_4 =>		-- (bd,An,Xn)=>, --(bd,PC,Xn)=>
 					set(hold_dwr) <= '1';
@@ -6989,17 +10084,17 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					IF brief(6)='0' AND brief(2)='1' THEN --Postindex
 						set(briefext) <= '1';
 						setstate <= "01";
-						next_micro_state <= st_AnXn2;
+						next_micro_state_c <= st_AnXn2;
 					ELSE
 						setstate <= "11";
-						next_micro_state <= nop;
+						next_micro_state_c <= nop;
 					END IF;
 					
 ----------------------------------------------------------------------------------------				
 				WHEN bra1 =>		--bra
 					IF exe_condition='1' THEN
 						TG68_PC_brw <= '1';	--pc+0000
-						next_micro_state <= nop;
+						next_micro_state_c <= nop;
 						if long_start='0' then
 							skipFetch <= '1'; -- AMR/GS - can't skip fetch for bra.l
 						end if;
@@ -7007,39 +10102,35 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					
 				WHEN bsr1 =>		--bsr short
 					TG68_PC_brw <= '1';	
-					next_micro_state <= nop;
+					next_micro_state_c <= nop;
 					
-				WHEN bsr2 =>		--bsr.w / bsr.l: push return PC, then branch
-					IF long_start='0' THEN
-						TG68_PC_brw <= '1';
+				WHEN bsr2 =>		--bsr
+					IF long_start='0' THEN	
+						TG68_PC_brw <= '1';	
 						skipFetch <= '1';	-- AMR - can't skip fetch for bsr.l
 					END IF;
-					-- set(presub) must fire HERE (atomic with the setstate="11" push write)
-					-- so the write EA is -(A7); see the bsr-decode comment above. Without it
-					-- the push landed on the branch target and the stack slot stayed $0.
-					set(presub) <= '1';
 					set(longaktion) <= '1';
 					writePC <= '1';
 					setstate <= "11";
-					next_micro_state <= nopnop;
+					next_micro_state_c <= nopnop;
 					setstackaddr <='1';
 				WHEN nopnop =>		--bsr
-					next_micro_state <= nop;
+					next_micro_state_c <= nop;
 
 				WHEN dbcc1 =>		--dbcc
 					IF exe_condition='0' THEN
 						Regwrena_now <= '1';
 						IF c_out(1)='1' THEN
 							skipFetch <= '1';
-							next_micro_state <= nop;
+							next_micro_state_c <= nop;
 							TG68_PC_brw <= '1';
 						-- BUG #394 FIX: MC68030 checks branch target alignment even when
 						-- counter expires. The pipeline computes target before the branch
 						-- decision is final. Odd target triggers address error regardless.
 						-- target = even_PC + displacement, so target(0) = displacement(0)
-						ELSIF last_data_read(0)='1' THEN
+						ELSIF last_data_read(0)='1' AND brdisp_bad='0' THEN
 							skipFetch <= '1';
-							next_micro_state <= nop;
+							next_micro_state_c <= nop;
 							TG68_PC_brw <= '1';
 						END IF;
 					END IF;
@@ -7050,7 +10141,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(alu_exec) <= '1';
 					set(alu_setFlags) <= '1';
 					setstate <="01";
-					next_micro_state <= chk21;
+					next_micro_state_c <= chk21;
 				WHEN chk21 =>			-- check lower bound
 					dest_2ndHbits <= '1';
 					IF sndOPC(15)='1' THEN
@@ -7064,7 +10155,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(alu_exec) <= '1';
 					set(alu_setFlags) <= '1';
 					setstate <="01";
-					next_micro_state <= chk22;
+					next_micro_state_c <= chk22;
 				WHEN chk22 =>			--check upper bound
 					dest_2ndHbits <= '1';
 					set(ea_data_OP2) <= '1';
@@ -7077,11 +10168,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(opcCHK2) <= '1';
 					IF sndOPC(11)='1' THEN
 						setstate <="01";
-						next_micro_state <= chk23;
+						next_micro_state_c <= chk23;
 					END IF;
 				WHEN chk23 =>
 						setstate <="01";
-						next_micro_state <= chk24;
+						next_micro_state_c <= chk24;
 				WHEN chk24 =>
 					IF Flags(0)='1'THEN
 						trapmake <= '1';
@@ -7090,14 +10181,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					
 				WHEN cas1 =>
 						setstate <="01";
-						next_micro_state <= cas2;
+						next_micro_state_c <= cas2;
 				WHEN cas2 =>
 					source_2ndMbits <= '1';
 					IF Flags(2)='1'THEN
 						setstate<="11";
 						set(write_reg) <= '1';
 						set(restore_ADDR) <= '1';
-						next_micro_state <= nop;
+						next_micro_state_c <= nop;
 					ELSE
 						set(Regwrena) <= '1';
 						set(ea_data_OP2) <='1';
@@ -7109,7 +10200,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					dest_2ndHbits <= '1';
 					dest_LDRareg <= sndOPC(15);
 					set(get_ea_now) <='1';
-					next_micro_state <= cas22;
+					next_micro_state_c <= cas22;
 				WHEN cas22 =>
 					setstate <= "01";
 					source_2ndLbits <= '1';
@@ -7117,11 +10208,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(addsub) <= '1';
 					set(alu_exec) <= '1';
 					set(alu_setFlags) <= '1';
-					next_micro_state <= cas23;
+					next_micro_state_c <= cas23;
 				WHEN cas23 =>
 					dest_LDRHbits <= '1';
 					set(get_ea_now) <='1';
-					next_micro_state <= cas24;
+					next_micro_state_c <= cas24;
 				WHEN cas24 =>
 					IF Flags(2)='1'THEN
 						set(alu_setFlags) <= '1';
@@ -7132,11 +10223,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(ea_data_OP1) <= '1';
 					set(addsub) <= '1';
 					set(alu_exec) <= '1';
-					next_micro_state <= cas25;
+					next_micro_state_c <= cas25;
 				WHEN cas25 =>
 					setstate <= "01";
 					set(hold_dwr) <= '1';
-					next_micro_state <= cas26;
+					next_micro_state_c <= cas26;
 				WHEN cas26 =>
 					IF Flags(2)='1'THEN -- write Update 1 to Destination 1
 						source_2ndMbits <= '1';
@@ -7145,7 +10236,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						dest_LDRareg <= sndOPC(15);
 						setstate <= "11";
 						set(get_ea_now) <='1';
-						next_micro_state <= cas27;
+						next_micro_state_c <= cas27;
 					ELSE		   			-- write Destination 2 to Compare 2 first
 						set(hold_dwr) <= '1';
 						set(hold_OP2) <='1';
@@ -7153,7 +10244,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(alu_move) <= '1';
 						set(Regwrena) <= '1';
 						set(ea_data_OP2) <='1';
-						next_micro_state <= cas28;
+						next_micro_state_c <= cas28;
 					END IF;
 				WHEN cas27 =>				-- write Update 2 to Destination 2
 					source_LDRMbits <= '1';
@@ -7161,7 +10252,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					dest_LDRHbits <= '1';
 					setstate <= "11";
 					set(get_ea_now) <='1';
-					next_micro_state <= nopnop;
+					next_micro_state_c <= nopnop;
 				WHEN cas28 =>				-- write Destination 1 to Compare 1 second
 					dest_2ndLbits <= '1';
 					set(alu_move) <= '1';
@@ -7176,7 +10267,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								set(Regwrena) <= '1';	--tg
 							END IF;
 						END IF;
-						next_micro_state <= movem2;
+						next_micro_state_c <= movem2;
 					END IF;
 				WHEN movem2 =>		--movem
 					IF movem_run='0' THEN
@@ -7184,7 +10275,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					ELSE	
 						set(movem_action) <= '1';
 						set(mem_addsub) <= '1';
-						next_micro_state <= movem2;
+						next_micro_state_c <= movem2;
 						IF opcode(10)='0' THEN
 							setstate <="11";
 							set(write_reg) <= '1';
@@ -7201,7 +10292,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					-- Forcing a nop bridge in that case ensures the next opcode comes from
 					-- a real fetch cycle, not from stale last_opc_read (extension word).
 					ELSIF state /= "00" THEN
-						next_micro_state <= nop;
+						next_micro_state_c <= nop;
 					END IF;
 
 				WHEN pack1 =>		-- pack -(Ax),-(Ay)
@@ -7212,7 +10303,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(update_ld) <= '1';
 					setstate <= "10";
 					set(presub) <= '1';
-					next_micro_state <= pack2;
+					next_micro_state_c <= pack2;
 					dest_areg <= '1';				
 				WHEN pack2 =>	
 					IF opcode(11 downto 9)="111" THEN
@@ -7229,7 +10320,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					dest_hbits <= '1'; 
 					dest_areg <= '1';
 					setstate <= "10";
-					next_micro_state <= pack3;
+					next_micro_state_c <= pack3;
 				WHEN pack3 =>	
 					skipFetch <= '1';
 					
@@ -7258,7 +10349,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					source_areg <= '1';
 					set(opcMOVE) <= '1';
 					set(Regwrena) <= '1';
-					next_micro_state <= link2;
+					next_micro_state_c <= link2;
 				WHEN link2 =>		-- link
 					setstackaddr <='1';
 					set(ea_data_OP2) <= '1';
@@ -7267,13 +10358,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <="10";
 					setstackaddr <='1';
 					set(postadd) <= '1';
-					next_micro_state <= unlink2;
+					next_micro_state_c <= unlink2;
 				WHEN unlink2 =>		-- unlink
 					set(ea_data_OP2) <= '1';
 					
 -- MC68030 UM 8.2.4: Setup stacked trace frame after Group 2 exception
 				WHEN trace_stk_grp2 =>
-					next_micro_state <= trap00;
+					next_micro_state_c <= trap00;
 					setstate <= "01";  -- Setup cycle, no memory access
 
 -- paste and copy form TH	---------
@@ -7283,11 +10374,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						-- ISP/MSP.  Give the register-file read side one cycle before
 						-- the first stack predecrement, otherwise the first frame word
 						-- is pushed on the old user stack.
-						next_micro_state <= trap00;
+						next_micro_state_c <= trap00;
 						setstackaddr <= '1';
 						setstate <= "01";
 					ELSE
-						next_micro_state <= trap0;
+						next_micro_state_c <= trap0;
 						set(presub) <= '1';
 						setstackaddr <='1';
 						setstate <= "11";
@@ -7296,7 +10387,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 ------------------------------------
 				WHEN trap0 =>		-- TRAP
 					IF exec(changeMode)='1' THEN
-						next_micro_state <= trap0;
+						next_micro_state_c <= trap0;
 						setstackaddr <= '1';
 						setstate <= "01";
 					ELSE
@@ -7307,13 +10398,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(writePC_add) <= '1';
 							datatype <= "01";
 --						set_datatype <= "10";
-							next_micro_state <= trap1;
+							next_micro_state_c <= trap1;
 						ELSE
 							IF trap_interrupt='1' OR trap_trace='1' OR trap_berr='1' THEN
 								writePC <= '1';
 							END IF;
 							datatype <= "10";
-							next_micro_state <= trap2;
+							next_micro_state_c <= trap2;
 						END IF;
 					END IF;
 
@@ -7325,7 +10416,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstackaddr <='1';
 					setstate <= "11";
 					datatype <= "10";
-					next_micro_state <= trap2;
+					next_micro_state_c <= trap2;
 				WHEN trap2 =>		-- TRAP
 					set(presub) <= '1';
 					setstackaddr <='1';
@@ -7333,12 +10424,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					datatype <= "01";
 					writeSR <= '1';
 					IF trap_berr='1' THEN
-						next_micro_state <= trap4;
+						next_micro_state_c <= trap4;
 					ELSIF cpu(1)='1' AND trap_interrupt='1' AND trap_SR(4)='1' THEN
 						-- MC68030: M=1 interrupt dual-frame - push throwaway on ISP
-						next_micro_state <= int2;
+						next_micro_state_c <= int2;
 					ELSE
-						next_micro_state <= trap3;
+						next_micro_state_c <= trap3;
 					END IF;
 				-- MC68030: Interrupt dual-frame push (M=1)
 				-- After trap2 pushes SR to MSP, swap to ISP and push Format $1 throwaway frame
@@ -7349,7 +10440,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					set(Regwrena) <= '1';   -- Enable register file write for A7 update
 					setstackaddr <= '1';
 					setstate <= "01";        -- Idle: let swap settle
-					next_micro_state <= int3;
+					next_micro_state_c <= int3;
 				WHEN int3 =>
 					-- Push Format $1 format/vector word (16-bit) on ISP
 					set(presub) <= '1';
@@ -7357,15 +10448,15 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "11";        -- Write
 					datatype <= "01";        -- 16-bit
 					-- data_write_tmp set in mux (Format $1 word)
-					next_micro_state <= int4;
+					next_micro_state_c <= int4;
 				WHEN int4 =>
 					-- Push Format $1 PC (32-bit) on ISP
-					writePC <= '1';          -- data_write_tmp <= TG68_PC
+					writePC <= '1';          -- data_write_tmp <= trap_pc_latched (interrupt frame)
 					set(presub) <= '1';
 					setstackaddr <= '1';
 					setstate <= "11";        -- Write
 					datatype <= "10";        -- 32-bit
-					next_micro_state <= int5;
+					next_micro_state_c <= int5;
 				WHEN int5 =>
 					-- Push Format $1 SR (16-bit) on ISP, then load handler
 					set(presub) <= '1';
@@ -7373,7 +10464,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "11";        -- Write
 					datatype <= "01";        -- 16-bit
 					writeSR <= '1';          -- data_write_tmp <= trap_SR & Flags
-					next_micro_state <= trap3;  -- Load handler vector
+					next_micro_state_c <= trap3;  -- Load handler vector
 
 				WHEN trap3 =>		-- TRAP
 					set_vectoraddr <= '1';
@@ -7383,9 +10474,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "10";
 					-- MC68030 UM 8.2.4: If Group 2 exception had trace pending, push stacked trace frame
 					IF trace_pending_group2 = '1' THEN
-						next_micro_state <= trace_stk_grp2;
+						next_micro_state_c <= trace_stk_grp2;
 					ELSE
-						next_micro_state <= nopnop;
+						next_micro_state_c <= nopnop;
 					END IF;
 
                 -- MC68030 Bus Error Stack Frame Generation (Format $A/$B)
@@ -7401,7 +10492,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     IF exec(changeMode)='1' THEN
                         setstate <= "01";
                         setstackaddr <= '1';
-                        next_micro_state <= berr_fill;
+                        next_micro_state_c <= berr_fill;
+                        -- User-mode fault: this A7-swap wait cycle pushes nothing, but
+                        -- the decode prologue decrements rot_cnt every cycle - without
+                        -- holding it here the fill loop pushes one long less (88 bytes)
+                        -- than the Format $B RTE pops (92), leaking SSP +4 per user
+                        -- fault and drifting the kernel-stack frames upward (NetBSD
+                        -- init dies with a format error within a few user faults).
+                        set_rot_cnt <= rot_cnt;
                     ELSE
                         setstate <= "11";
                         set(presub) <= '1';
@@ -7409,9 +10507,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         setstackaddr <= '1';
                         datatype <= "10";
                         IF rot_cnt = "000001" THEN
-                            next_micro_state <= berr1;  -- Done filling, push standard frame
+                            next_micro_state_c <= berr1;  -- Done filling, push standard frame
                         ELSE
-                            next_micro_state <= berr_fill;  -- More zero longwords to push
+                            next_micro_state_c <= berr_fill;  -- More zero longwords to push
                         END IF;
                     END IF;
 
@@ -7419,14 +10517,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     IF exec(changeMode)='1' THEN
                         setstate <= "01";
                         setstackaddr <= '1';
-                        next_micro_state <= berr1;
+                        next_micro_state_c <= berr1;
                     ELSE
                         setstate <= "11";
                         set(presub) <= '1';
                         set(longaktion) <= '1';
                         setstackaddr <= '1';
                         datatype <= "10";
-                        next_micro_state <= berr2;
+                        next_micro_state_c <= berr2;
                     END IF;
                 WHEN berr2 => -- Push Data Output Buffer ($18-$1B)
                     setstate <= "11";
@@ -7434,42 +10532,42 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     set(longaktion) <= '1';
                     setstackaddr <= '1';
                     datatype <= "10";
-                    next_micro_state <= berr3;
+                    next_micro_state_c <= berr3;
                 WHEN berr3 => -- Push Internal Regs ($14-$17)
                     setstate <= "11";
                     set(presub) <= '1';
                     set(longaktion) <= '1';
                     setstackaddr <= '1';
                     datatype <= "10";
-                    next_micro_state <= berr4;
+                    next_micro_state_c <= berr4;
                 WHEN berr4 => -- Push Fault Address ($10-$13)
                     setstate <= "11";
                     set(presub) <= '1';
                     set(longaktion) <= '1';
                     setstackaddr <= '1';
                     datatype <= "10";
-                    next_micro_state <= berr5;
+                    next_micro_state_c <= berr5;
                 WHEN berr5 => -- Push Instruction Pipe ($0C-$0F)
                     setstate <= "11";
                     set(presub) <= '1';
                     set(longaktion) <= '1';
                     setstackaddr <= '1';
                     datatype <= "10";
-                    next_micro_state <= berr6;
+                    next_micro_state_c <= berr6;
                 WHEN berr6 => -- Push SSW ($08-$0B)
                     setstate <= "11";
                     set(presub) <= '1';
                     set(longaktion) <= '1';
                     setstackaddr <= '1';
                     datatype <= "10";
-                    next_micro_state <= berr7;
+                    next_micro_state_c <= berr7;
                 WHEN berr7 => -- Push Format/Vector ($06) & PC Lo ($04)
                     setstate <= "11";
                     set(presub) <= '1';
                     set(longaktion) <= '1';
                     setstackaddr <= '1';
                     datatype <= "10";
-                    next_micro_state <= berr8;
+                    next_micro_state_c <= berr8;
                 WHEN berr8 => -- Push PC Hi ($02) & SR ($00) -> Then read vector
                     setstate <= "11";
                     set(presub) <= '1';
@@ -7478,7 +10576,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     datatype <= "10";
                     -- Transition to trap3 which does the vector table READ
                     -- (set_vectoraddr + directPC need a READ cycle, not a WRITE)
-                    next_micro_state <= trap3;
+                    next_micro_state_c <= trap3;
 
 				WHEN trap4 =>		-- TRAP
 					set(presub) <= '1';
@@ -7486,21 +10584,21 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstate <= "11";
 					datatype <= "01";
 					writeSR <= '1';
-					next_micro_state <= trap5;
+					next_micro_state_c <= trap5;
 				WHEN trap5 =>		-- TRAP
 					set(presub) <= '1';
 					setstackaddr <='1';
 					setstate <= "11";
 					datatype <= "10";
 					writeSR <= '1';
-					next_micro_state <= trap6;
+					next_micro_state_c <= trap6;
 				WHEN trap6 =>		-- TRAP
 					set(presub) <= '1';
 					setstackaddr <='1';
 					setstate <= "11";
 					datatype <= "01";
 					writeSR <= '1';
-					next_micro_state <= trap3;
+					next_micro_state_c <= trap3;
 					
 										-- return from exception - RTE
 										-- fetch PC and status register from stack
@@ -7509,6 +10607,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 										-- frame format. If the frame format is
 										-- 2 another two words have to be taken
 										-- from the stack
+				-- KNOWN LIMITATION (TG68K_030_changelog.md): the frame is read straight through, its two ends not
+				-- checked first (UM 8.2) - a bus error on its first word halts, on a middle long is a bus error
 				WHEN rte1 =>		-- RTE
 					datatype <= "10";
 					setstate <= "10";
@@ -7519,7 +10619,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(update_FC) <= '1';
 						set(direct_delta) <= '1';	
 					END IF;
-					next_micro_state <= rte2;
+					next_micro_state_c <= rte2;
 				WHEN rte2 =>		-- RTE
 					datatype <= "01";
 					set(update_FC) <= '1';
@@ -7528,19 +10628,19 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						setstate <= "10";
 						set(postadd) <= '1';
 						setstackaddr <= '1';
-						next_micro_state <= rte3;
+						next_micro_state_c <= rte3;
 					ELSE
-						next_micro_state <= nop;
+						next_micro_state_c <= nop;
 					END IF;
 --				WHEN rte3 =>			-- RTE
---					next_micro_state <= nop;
+--					next_micro_state_c <= nop;
 ----					set(update_FC) <= '1';
 -- paste and copy form TH	---------	
 				when rte3 => -- RTE
 					setstate <= "01"; -- idle state to wait
 											-- for input data to
 											-- arrive
-					next_micro_state <= rte4;
+					next_micro_state_c <= rte4;
 				WHEN rte4 =>         -- RTE
 					-- MC68030 stack frame format validation (bits 15-12 of format/vector word)
 					-- MC68030 User's Manual Section 6.4 - Exception Stack Frames:
@@ -7566,16 +10666,16 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 								-- M=0: second frame on ISP (current stack), no swap needed
 								setstackaddr <= '1';
 								setstate <= "01";         -- Idle for swap to settle
-								next_micro_state <= rte6; -- Read SR from second frame
+								next_micro_state_c <= rte6; -- Read SR from second frame
 							ELSE
 								-- 68000/68010: no Format $1 chaining, treat as normal
 								datatype <= "01";
-								next_micro_state <= nop;
+								next_micro_state_c <= nop;
 							END IF;
 						WHEN "0000" =>
 							-- Format $0: 4-word frame - no additional reads needed
 							datatype <= "01";
-							next_micro_state <= nop;
+							next_micro_state_c <= nop;
 							IF format1_chain_active='1' THEN
 								-- Swap back after dual-frame: save A7 to MSP
 								set(to_MSP) <= '1';
@@ -7616,7 +10716,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(postadd) <= '1';
 							setstackaddr <= '1';
 							set_rot_cnt <= "000001"; -- 1 longword remaining
-							next_micro_state <= rte5;
+							next_micro_state_c <= rte5;
 						WHEN "1001" =>
 							-- Format 9: 10-word frame - read 3 more longwords (12 bytes)
 							setstate <= "10"; -- read
@@ -7624,7 +10724,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(postadd) <= '1';
 							setstackaddr <= '1';
 							set_rot_cnt <= "000011"; -- 3 longwords remaining
-							next_micro_state <= rte5;
+							next_micro_state_c <= rte5;
 						WHEN "1010" =>
 							-- Format A: 16-word frame - read 6 more longwords (24 bytes)
 							setstate <= "10"; -- read
@@ -7632,7 +10732,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(postadd) <= '1';
 							setstackaddr <= '1';
 							set_rot_cnt <= "000110"; -- 6 longwords remaining
-							next_micro_state <= rte5;
+							next_micro_state_c <= rte5;
 						WHEN "1011" =>
 							-- Format B: 46-word frame - read 21 more longwords (84 bytes)
 							setstate <= "10"; -- read
@@ -7640,10 +10740,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							set(postadd) <= '1';
 							setstackaddr <= '1';
 							set_rot_cnt <= "010101"; -- 21 longwords remaining
-							next_micro_state <= rte5;
+							next_micro_state_c <= rte5;
 						WHEN OTHERS =>
 							-- Invalid format for MC68030 - generate Format Error exception (vector 14)
-							-- Formats $4-$8, $C-$F are not valid on MC68030
+							-- Formats $3-$8, $C-$F are not valid on MC68030
+							-- ($3/$4/$7 are MC68040 frames, $8 is MC68010, $C is CPU32
+							-- per M68000PRM Appendix B Figures B-6..B-9, B-13..B-15)
 							-- Hold fetch/retire while trap dispatch logic takes over on next cycle.
 							-- Without this, a transient fetch can occur from the frame PC after
 							-- directSR, leading to illegal/double-fault paths before vector 14.
@@ -7663,10 +10765,21 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							IF rte_fmt_a_replay_size = "10" THEN
 								set(longaktion) <= '1';
 							END IF;
-							next_micro_state <= rte_mmu_replay;
+							next_micro_state_c <= rte_mmu_replay;
+						ELSIF rte_format_word(15 downto 12) = "1001" AND cp_rte_iw(15 downto 12) = "1111" THEN
+							-- a coprocessor's frame $9: back into its dialog, which
+							-- reads the response CIR again (UM 8.1.13; 7d B3) - no
+							-- fetch at the restored PC, which is scanPC
+							setstate <= "01";
+							next_micro_state_c <= cp_rte;
+						ELSIF rte_format_word(15 downto 12) = "1011" AND cp_rb(31 downto 28) = "1100" THEN
+							-- a coprocessor dialog's long frame (7d B5c): back into
+							-- it, the faulted beat to go out again
+							setstate <= "01";
+							next_micro_state_c <= cp_rsm;
 						ELSE
 							-- Last read completed - RTE is finishing
-							next_micro_state <= nop;
+							next_micro_state_c <= nop;
 						END IF;
 						-- MC68030: Swap back after dual-frame if needed
 						IF format1_chain_active='1' THEN
@@ -7698,25 +10811,38 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							IF FlagsSR(5)='0' THEN
 								interrupt_mode_clr_req <= '1';
 							END IF;
+						-- An RTE back into a coprocessor dialog (frame $9, or a dialog's
+						-- long frame) reaches no instruction boundary, so the deferred
+						-- S->U swap must happen here: the dialog's -(A7)/(A7)+/d(A7)
+						-- would otherwise take the kernel stack (KNOWN ISSUES 26)
+						IF cpu(1)='1' AND FlagsSR(5)='0' AND preSVmode='1' AND rte_fmt_a_replay_needed='0' AND
+						   ((rte_format_word(15 downto 12) = "1001" AND cp_rte_iw(15 downto 12) = "1111") OR
+						    (rte_format_word(15 downto 12) = "1011" AND cp_rb(31 downto 28) = "1100")) THEN
+							set(changeMode) <= '1';
+						END IF;
 					ELSE
 						-- More longwords to read
 						setstate <= "10"; -- read
 						datatype <= "10"; -- long word
 						set(postadd) <= '1';
 						setstackaddr <= '1';
-							next_micro_state <= rte5;
+							next_micro_state_c <= rte5;
 						END IF;
 
 					WHEN rte_mmu_replay =>
 						-- The replay write cycle was scheduled by the final rte5 frame
 						-- read.  Keep the saved data size visible until the bus cycle
-						-- completes, then resume at the already-restored stacked PC.
+						-- completes, then take one fetch-sync cycle at the restored PC.
 						datatype <= rte_fmt_a_replay_size;
 						set_datatype <= rte_fmt_a_replay_size;
-						IF rte_fmt_a_replay_size = "10" THEN
-							set(longaktion) <= '1';
-						END IF;
-						next_micro_state <= nop;
+						next_micro_state_c <= rte_mmu_replay_sync;
+
+					WHEN rte_mmu_replay_sync =>
+						-- The first post-replay fetch is now on the bus.  Retire it as
+						-- the next opcode immediately; generic nop/nopnop either retires
+						-- too early on replay data (long replays shift by a beat) or too
+						-- late on an extension word.
+						next_micro_state_c <= idle;
 
 					-- MC68030: RTE Format $1 chain - read SR from second stack frame
 					WHEN rte6 =>
@@ -7726,11 +10852,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					setstackaddr <= '1';         -- Use stack address
 					set(directSR) <= '1';        -- Load SR from this read
 					datatype <= "01";            -- 16-bit (SR word)
-					next_micro_state <= rte1;    -- Continue with PC read
+					next_micro_state_c <= rte1;    -- Continue with PC read
 -------------------------------------
 
 				WHEN rtd1 =>		-- RTD
-					next_micro_state <= rtd2;
+					next_micro_state_c <= rtd2;
 				WHEN rtd2 =>		-- RTD
 					setstackaddr <= '1';
 					set(Regwrena) <= '1';
@@ -7822,13 +10948,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							-- (d16,An): displacement word fetched this cycle, available in last_data_read
 							-- at ld_dAn1 which uses setdisp='1' to read it
 							setstate <= "01";  -- prevent next cycle from fetching
-							next_micro_state <= ld_dAn1;
+							next_micro_state_c <= ld_dAn1;
 						ELSIF opcode(5 downto 3)="110" THEN
 							-- (d8,An,Xn): EA extension word fetched this cycle
 							-- Load it into brief via getbrief for ld_AnXn1
 							getbrief <= '1';
 							setstate <= "01";
-							next_micro_state <= ld_AnXn1;
+							next_micro_state_c <= ld_AnXn1;
 						ELSIF opcode(5 downto 3)="111" THEN
 							-- Absolute modes: route to ld_nn for address fetch
 							-- BUG #325 FIX: Do NOT use longaktion for absolute LONG mode.
@@ -7846,11 +10972,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 							ELSE
 								setstate <= "01";  -- xxx.W: word already fetched, prevent extra fetch
 							END IF;
-							next_micro_state <= ld_nn;
+							next_micro_state_c <= ld_nn;
 						ELSE
 							-- Simple (An), (An)+, -(An) modes: go directly to moves1
 							setstate <= "01";
-							next_micro_state <= moves1;
+							next_micro_state_c <= moves1;
 						END IF;
 
 				WHEN moves1 =>		-- MOVES instruction
@@ -7918,9 +11044,9 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					-- Simple modes (An)/(An)+/-(An) don't need this because moves0's
 					-- state="00" cycle already fetched the next instruction into last_opc_read.
 					IF opcode(5 downto 3)="101" OR opcode(5 downto 3)="110" OR opcode(5 downto 3)="111" THEN
-						next_micro_state <= nopnop;
+						next_micro_state_c <= nopnop;
 					ELSE
-						next_micro_state <= nop;
+						next_micro_state_c <= nop;
 					END IF;
 					IF moves_direction='1' THEN
 						-- MOVES Rn,<ea> - Register to Memory using DFC (dr=1)
@@ -7940,12 +11066,892 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						END IF;
 					-- END IF;  -- BUG #170: reserved bits check
 
+                -- ------------------------------------------------------------
+                -- The MC68882's dialog (7d stage B; docs/cp030_mpu_protocol.md
+                -- sections 3.4, 3.5 and 5).  Every CIR access is one beat: the
+                -- state that schedules it sets cp_cir_next with the register
+                -- and, for a write, the data; a read's word is cp_prim from the
+                -- beat's completion.
+                WHEN cp_decode =>
+                    setstate <= "01";
+                    IF fline_context_valid = '0' AND mmu_restart_active = '1' THEN
+                        -- KNOWN ISSUES 40: the second word's fetch faulted - the context never latches; the instruction
+                        -- ends here (setstate "00", idle) and the bus error dispatches (the wait below hung the CPU)
+                        setstate <= "00";
+                    ELSIF fline_context_valid = '0' THEN
+                        next_micro_state_c <= cp_decode;
+                    ELSIF fline_opcode_latch(8 downto 6) = "100" THEN
+                        -- cpSAVE (B4; UM 10.2.3.3): the initiating access is a
+                        -- read of the save CIR ($04)
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00100";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_fmtw;
+                    ELSIF fline_opcode_latch(8 downto 6) = "101" THEN
+                        -- cpRESTORE (UM 10.2.3.4): the effective address first,
+                        -- then the format word from memory
+                        next_micro_state_c <= cp_eat;
+                    ELSE
+                        -- the command word to the command CIR ($0A), or the
+                        -- operation word to the condition CIR ($0E): the
+                        -- initiating access
+                        cp_cir_next <= '1';
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "11";
+                        IF fline_opcode_latch(8 downto 6) = "000" THEN
+                            cp_cir_off <= "01010";
+                            cp_wdata <= x"0000" & pmmu_brief;
+                        ELSIF fline_opcode_latch(8 downto 6) = "001" THEN
+                            -- cpScc, cpDBcc, cpTRAPcc: the condition word (B3)
+                            cp_cir_off <= "01110";
+                            cp_wdata <= x"0000" & pmmu_brief;
+                        ELSE
+                            cp_cir_off <= "01110";
+                            cp_wdata <= x"0000" & fline_opcode_latch;
+                        END IF;
+                        next_micro_state_c <= cp_rsp;
+                    END IF;
+
+                WHEN cp_rsp =>
+                    -- read the response CIR ($00), once a step: reading
+                    -- consumes a service primitive (881UM 7.2.1) - unless
+                    -- the initiating write just ended in a bus error: no
+                    -- coprocessor, the F-line (UM 10.5.2.8; B5)
+                    IF cp_nocp = '1' THEN
+                        setstate <= "01";
+                        trap_1111 <= '1';
+                        trapmake <= '1';
+                    ELSE
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00000";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_rspw;
+                    END IF;
+
+                WHEN cp_rspw =>
+                    -- the read in progress; cp_prim takes its word
+                    setstate <= "01";
+                    next_micro_state_c <= cp_dsp;
+
+                WHEN cp_dsp =>
+                    setstate <= "01";
+                    IF cp_prim(14) = '1' AND cp_pcdone = '0' THEN
+                        -- PC = 1: the operation word's address to the
+                        -- instruction address CIR ($18) first, whatever the
+                        -- primitive (030 UM 10.4.2)
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "11000";
+                        cp_wdata <= opcode_pc;
+                        datatype <= "10";
+                        set_datatype <= "10";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_pcw;
+                    ELSIF cp_prim(13 downto 9) = "00100" THEN
+                        -- null (5.2): CA = 1 reads again; CA = 0 ends the
+                        -- dialog - a general instruction is done, a
+                        -- conditional takes TF
+                        IF cp_irq_take = '1' THEN
+                            -- CA = 1 (or a traced cpGEN's read-on, B5), IA = 1
+                            -- and an interrupt pending: taken here with frame
+                            -- $9, the RTE reading the response again (5.2, UM
+                            -- 10.5.2.6; B3)
+                            next_micro_state_c <= cp_irq;
+                        ELSIF cp_prim(15) = '1' OR cp_twait = '1' THEN
+                            cp_cir_next <= '1';
+                            cp_cir_off <= "00000";
+                            datatype <= "01";
+                            set_datatype <= "01";
+                            setstate <= "10";
+                            next_micro_state_c <= cp_rspw;
+                        ELSIF fline_opcode_latch(8 downto 6) = "000" THEN
+                            next_micro_state_c <= cp_done;
+                        ELSE
+                            next_micro_state_c <= cp_cond;   -- a conditional completes on TF (B3)
+                        END IF;
+                    ELSIF fline_opcode_latch(8 downto 6) = "000" AND
+                          (cp_prim(12 downto 11) = "10" OR cp_prim(12 downto 8) = "00001") THEN
+                        -- evaluate EA and transfer data (5.7), transfer multiple
+                        -- coprocessor registers (5.14) - a general instruction's
+                        next_micro_state_c <= cp_eat;
+                    ELSIF cp_prim(12 downto 8) = "01100" AND cp_prim(13) = '0' AND
+                          (fline_opcode_latch(8 downto 6) = "000" OR cp_prim(15) = '1') THEN
+                        -- transfer single main-processor register (5.11) to the
+                        -- coprocessor: Dn or An, a long to the operand CIR (a
+                        -- conditional's only with CA = 1, 3.3)
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "10000";
+                        cp_wdata <= cp_read_data;
+                        datatype <= "10";
+                        set_datatype <= "10";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_tsr;
+                    ELSIF cp_prim(13 downto 9) = "01110" THEN
+                        -- take pre-instruction (5.16) or mid-instruction
+                        -- (5.17, B3) exception: XA ($0002 to the control CIR,
+                        -- $02), then frame $0 at the operation word, or $9
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00010";
+                        cp_wdata <= x"00000002";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_xa;
+                    ELSE
+                        -- Every other primitive (B3): a protocol violation - no
+                        -- control CIR write, frame $9, vector 13 (UM 10.5.2.1).
+                        -- That covers the primitives the 68882 never sends too
+                        -- (busy, supervisor check, take post-instruction and
+                        -- the rest; docs/cp030_mpu_protocol.md 11.3): a handler
+                        -- can emulate them, as for any code the MPU does not
+                        -- recognise (UM 10.4).
+                        trap_cp9 <= '1';
+                        trap_cppv <= '1';
+                        trapmake <= '1';
+                    END IF;
+
+                WHEN cp_tsr =>
+                    -- the register in flight; CA = 1 reads the response again
+                    IF cp_prim(15) = '1' THEN
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00000";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_rspw;
+                    ELSE
+                        setstate <= "01";
+                        next_micro_state_c <= cp_done;
+                    END IF;
+
+                WHEN cp_eat =>
+                    -- the operand's effective address, from the operation word's
+                    -- EA field; cp_ea, cp_len and the rest are set at this edge
+                    setstate <= "01";
+                    IF cp_ss = '1' THEN
+                        -- cpSAVE/cpRESTORE (B4): the EA's class was checked at
+                        -- decode; the first extension word is cp_w already
+                        IF fline_opcode_latch(5 downto 3) = "100" THEN
+                            next_micro_state_c <= cp_prea;
+                        ELSIF fline_opcode_latch(5 downto 3) = "010" OR fline_opcode_latch(5 downto 3) = "011" THEN
+                            next_micro_state_c <= cp_ssea;
+                        ELSE
+                            next_micro_state_c <= cp_ea1;
+                        END IF;
+                    ELSIF cp_scc = '1' THEN
+                        -- cpScc's destination (B3; checked at decode): a byte,
+                        -- its extension words at scanPC after the dialog
+                        IF fline_opcode_latch(5 downto 3) = "000" THEN
+                            next_micro_state_c <= cp_sccd;
+                        ELSIF fline_opcode_latch(5 downto 3) = "010" OR fline_opcode_latch(5 downto 3) = "011" THEN
+                            next_micro_state_c <= cp_xfr;
+                        ELSIF fline_opcode_latch(5 downto 3) = "100" THEN
+                            next_micro_state_c <= cp_prea;
+                        ELSE
+                            setstate <= "00";
+                            next_micro_state_c <= cp_extw;
+                        END IF;
+                    ELSIF cp_ea_ok = '0' THEN
+                        -- not in the primitive's class: AB ($0001 to the
+                        -- control CIR), then the F-line, frame $0 (5.7 F1, 5.14)
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00010";
+                        cp_wdata <= x"00000001";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_abf;
+                    ELSIF cp_pv = '1' THEN
+                        -- a protocol violation (5.7 P2-P4, 5.14's odd length;
+                        -- B3): frame $9, vector 13, no control CIR write
+                        trap_cp9 <= '1';
+                        trap_cppv <= '1';
+                        trapmake <= '1';
+                    ELSIF fline_opcode_latch(5 downto 4) = "00" THEN
+                        -- register direct: the register's low bytes to the
+                        -- operand CIR, or the CIR's into the register at the
+                        -- read's end
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "10000";
+                        cp_wdata <= cp_read_data;
+                        datatype <= cp_psize0;
+                        set_datatype <= cp_psize0;
+                        IF cp_prim(13) = '0' THEN
+                            setstate <= "11";
+                            next_micro_state_c <= cp_oww;
+                        ELSE
+                            setstate <= "10";
+                            next_micro_state_c <= cp_rdreg;
+                        END IF;
+                    ELSIF fline_opcode_latch(5 downto 3) = "010" OR fline_opcode_latch(5 downto 3) = "011" THEN
+                        IF cp_prim(12 downto 8) = "00001" THEN
+                            next_micro_state_c <= cp_rsel;
+                        ELSE
+                            next_micro_state_c <= cp_xfr;
+                        END IF;
+                    ELSIF fline_opcode_latch(5 downto 3) = "100" THEN
+                        IF cp_prim(12 downto 8) = "00001" THEN
+                            next_micro_state_c <= cp_rsel;
+                        ELSE
+                            next_micro_state_c <= cp_prea;
+                        END IF;
+                    ELSIF fline_opcode_latch(5 downto 0) = "111100" THEN
+                        next_micro_state_c <= cp_xfr;             -- immediate: the data follow
+                    ELSE
+                        -- an extension word first: fetch it (scanPC)
+                        setstate <= "00";
+                        next_micro_state_c <= cp_extw;
+                    END IF;
+
+                WHEN cp_abf =>
+                    -- the abort in flight: the F-line
+                    trap_1111 <= '1';
+                    trapmake <= '1';
+
+                WHEN cp_prea =>
+                    -- -(An): An takes the decremented address before the
+                    -- transfer (5.7 step 1)
+                    setstate <= "01";
+                    IF cp_ss = '1' THEN
+                        next_micro_state_c <= cp_ssea;     -- a save's frame (B4)
+                    ELSE
+                        next_micro_state_c <= cp_xfr;
+                    END IF;
+
+                WHEN cp_extw =>
+                    -- the extension word in flight; cp_w takes it
+                    setstate <= "01";
+                    next_micro_state_c <= cp_ea1;
+
+                WHEN cp_ea1 =>
+                    -- cp_ea from the extension word, at this edge
+                    setstate <= "01";
+                    IF fline_opcode_latch(5 downto 0) = "111001" THEN
+                        -- (xxx).L: the second word
+                        setstate <= "00";
+                        next_micro_state_c <= cp_extw2;
+                    ELSIF (fline_opcode_latch(5 downto 3) = "110" OR fline_opcode_latch(5 downto 0) = "111011") AND
+                          cp_w(8) = '1' AND cp_w(3) = '0' AND cp_w(5 downto 4) /= "00" AND
+                          NOT (cp_w(6) = '0' AND cp_w(2 downto 0) = "100") AND
+                          NOT (cp_w(6) = '1' AND cp_w(2) = '1') THEN
+                        -- the full extension format (UM 2.2; KNOWN ISSUES 20):
+                        -- the base displacement's words first, if any
+                        IF cp_w(5 downto 4) = "01" THEN
+                            next_micro_state_c <= cp_fx;
+                        ELSE
+                            setstate <= "00";
+                            next_micro_state_c <= cp_fbd;
+                        END IF;
+                    ELSIF (fline_opcode_latch(5 downto 3) = "110" OR fline_opcode_latch(5 downto 0) = "111011") AND
+                          cp_w(8) = '1' THEN
+                        -- a reserved full-format encoding (bit 3 set, BD SIZE 00,
+                        -- I/IS 100, or IS = 1 with I/IS 1xx; UM Table 2-2): the
+                        -- F-line (a save the chip has begun is ended first with AB)
+                        IF cp_ss = '1' AND fline_opcode_latch(6) = '0' THEN
+                            cp_cir_next <= '1';
+                            cp_cir_off <= "00010";
+                            cp_wdata <= x"00000001";
+                            datatype <= "01";
+                            set_datatype <= "01";
+                            setstate <= "11";
+                            next_micro_state_c <= cp_abf;
+                        ELSE
+                            trap_1111 <= '1';
+                            trapmake <= '1';
+                        END IF;
+                    ELSIF cp_ss = '1' THEN
+                        next_micro_state_c <= cp_ssea;
+                    ELSIF cp_prim(12 downto 8) = "00001" THEN
+                        next_micro_state_c <= cp_rsel;
+                    ELSE
+                        next_micro_state_c <= cp_xfr;
+                    END IF;
+
+                WHEN cp_fbd =>
+                    -- a base displacement word in flight (cp_ea takes it).
+                    -- Every word fetch returns through an internal step, so
+                    -- the next fetch is scheduled with TG68_PC past this word
+                    -- - the resume record's PC (cp_bk_pc), as (xxx).L's
+                    -- second word through cp_ea1
+                    setstate <= "01";
+                    next_micro_state_c <= cp_fx;
+
+                WHEN cp_fx =>
+                    -- a long bd's first word taken (cp_half): its second;
+                    -- else base + bd (+ a preindex) is in cp_ea: the pointer's
+                    -- read, or no indirection (I/IS = 000) and the EA is complete
+                    setstate <= "01";
+                    IF cp_w(5 downto 4) = "11" AND cp_half = '1' THEN
+                        setstate <= "00";
+                        next_micro_state_c <= cp_fbd;
+                    ELSIF cp_w(2 downto 0) /= "000" THEN
+                        cp_mem_next <= '1';
+                        datatype <= "10";
+                        set_datatype <= "10";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_fmi;
+                    ELSIF cp_ss = '1' THEN
+                        next_micro_state_c <= cp_ssea;
+                    ELSIF cp_prim(12 downto 8) = "00001" THEN
+                        next_micro_state_c <= cp_rsel;
+                    ELSE
+                        next_micro_state_c <= cp_xfr;
+                    END IF;
+
+                WHEN cp_fmi =>
+                    -- the pointer in flight; cp_ea takes it (and a postindex)
+                    setstate <= "01";
+                    next_micro_state_c <= cp_fy;
+
+                WHEN cp_fy =>
+                    -- the outer displacement's words, if any (a long od's
+                    -- second word comes back here too, cp_half set)
+                    setstate <= "01";
+                    IF cp_w(1 downto 0) = "01" THEN
+                        IF cp_ss = '1' THEN
+                            next_micro_state_c <= cp_ssea;
+                        ELSIF cp_prim(12 downto 8) = "00001" THEN
+                            next_micro_state_c <= cp_rsel;
+                        ELSE
+                            next_micro_state_c <= cp_xfr;
+                        END IF;
+                    ELSE
+                        setstate <= "00";
+                        next_micro_state_c <= cp_fod;
+                    END IF;
+
+                WHEN cp_fod =>
+                    -- an outer displacement word in flight (cp_ea takes it);
+                    -- a long's first word: back through cp_fy for the second
+                    setstate <= "01";
+                    IF cp_w(1 downto 0) = "11" AND cp_half = '0' THEN
+                        next_micro_state_c <= cp_fy;
+                    ELSIF cp_ss = '1' THEN
+                        next_micro_state_c <= cp_ssea;
+                    ELSIF cp_prim(12 downto 8) = "00001" THEN
+                        next_micro_state_c <= cp_rsel;
+                    ELSE
+                        next_micro_state_c <= cp_xfr;
+                    END IF;
+
+                WHEN cp_extw2 =>
+                    -- (xxx).L's second word in flight; cp_ea takes both
+                    setstate <= "01";
+                    IF cp_ss = '1' THEN
+                        next_micro_state_c <= cp_ssea;
+                    ELSIF cp_prim(12 downto 8) = "00001" THEN
+                        next_micro_state_c <= cp_rsel;
+                    ELSE
+                        next_micro_state_c <= cp_xfr;
+                    END IF;
+
+                WHEN cp_xfr =>
+                    -- the transfer loop: the next part, or the end
+                    setstate <= "01";
+                    IF cp_len = x"00" THEN
+                        next_micro_state_c <= cp_fin;
+                    ELSIF fline_opcode_latch(5 downto 0) = "111100" THEN
+                        -- immediate: the data from the instruction stream
+                        setstate <= "00";
+                        next_micro_state_c <= cp_imw;
+                    ELSIF cp_scc = '1' THEN
+                        -- cpScc (B3): the byte, all ones for TF = 1, else zero
+                        cp_mem_next <= '1';
+                        cp_wdata <= (others => cp_prim(0));
+                        datatype <= "00";
+                        set_datatype <= "00";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_mww;
+                    ELSIF cp_frcp = '0' THEN
+                        -- memory to the coprocessor: read the part
+                        cp_mem_next <= '1';
+                        datatype <= cp_psize;
+                        set_datatype <= cp_psize;
+                        setstate <= "10";
+                        next_micro_state_c <= cp_mrdw;
+                    ELSE
+                        -- the coprocessor to memory: read the operand CIR's part
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "10000";
+                        datatype <= cp_psize;
+                        set_datatype <= cp_psize;
+                        setstate <= "10";
+                        next_micro_state_c <= cp_ordw;
+                    END IF;
+
+                WHEN cp_mrdw =>
+                    -- the memory read in flight; cp_data takes it
+                    setstate <= "01";
+                    next_micro_state_c <= cp_ow;
+
+                WHEN cp_ow =>
+                    -- the part to the operand CIR ($10)
+                    cp_cir_next <= '1';
+                    cp_cir_off <= "10000";
+                    cp_wdata <= cp_data;
+                    datatype <= cp_psize;
+                    set_datatype <= cp_psize;
+                    setstate <= "11";
+                    next_micro_state_c <= cp_oww;
+
+                WHEN cp_oww =>
+                    -- the CIR write in flight; the address and the count move on
+                    setstate <= "01";
+                    next_micro_state_c <= cp_xfr;
+
+                WHEN cp_ordw =>
+                    -- the CIR read in flight; cp_data takes it
+                    setstate <= "01";
+                    next_micro_state_c <= cp_mw;
+
+                WHEN cp_mw =>
+                    -- the part to memory at cp_ea
+                    cp_mem_next <= '1';
+                    cp_wdata <= cp_data;
+                    datatype <= cp_psize;
+                    set_datatype <= cp_psize;
+                    setstate <= "11";
+                    next_micro_state_c <= cp_mww;
+
+                WHEN cp_mww =>
+                    -- the memory write in flight; the address and the count move on
+                    setstate <= "01";
+                    next_micro_state_c <= cp_xfr;
+
+                WHEN cp_rdreg =>
+                    -- the CIR read in flight; the register takes it at its end
+                    setstate <= "01";
+                    next_micro_state_c <= cp_fin;
+
+                WHEN cp_imw =>
+                    -- an immediate word in flight: a long wants two; the second
+                    -- through the internal step cp_xfr, so its fetch is scheduled
+                    -- with TG68_PC past the first - the resume record's PC
+                    -- (KNOWN ISSUES 38/39: scheduled from here, a fault on the
+                    -- second word resumed by fetching the first one again)
+                    setstate <= "01";
+                    IF cp_part = "100" AND cp_half = '0' THEN
+                        next_micro_state_c <= cp_xfr;
+                    ELSE
+                        next_micro_state_c <= cp_ow;
+                    END IF;
+
+                WHEN cp_rsel =>
+                    -- transfer multiple: read the register select CIR ($14)
+                    cp_cir_next <= '1';
+                    cp_cir_off <= "10100";
+                    datatype <= "01";
+                    set_datatype <= "01";
+                    setstate <= "10";
+                    next_micro_state_c <= cp_rselw;
+
+                WHEN cp_rselw =>
+                    -- the mask in flight; its ones are the registers to move
+                    setstate <= "01";
+                    next_micro_state_c <= cp_mmreg;
+
+                WHEN cp_mmreg =>
+                    -- the next register, or the end
+                    setstate <= "01";
+                    IF cp_mmcnt = "0000" THEN
+                        next_micro_state_c <= cp_fin;
+                    ELSE
+                        next_micro_state_c <= cp_xfr;
+                    END IF;
+
+                WHEN cp_fin =>
+                    -- this operand (or FMOVEM's register) moved: FMOVEM's
+                    -- next, or the address register's update and the next
+                    -- primitive (CA = 1) or the end
+                    setstate <= "01";
+                    IF cp_mm = '1' AND cp_mmcnt /= "0000" THEN
+                        next_micro_state_c <= cp_mmreg;
+                    ELSIF cp_ss = '1' AND (fline_opcode_latch(5 downto 4) = "01" OR
+                                           fline_opcode_latch(5 downto 3) = "100") THEN
+                        -- cpSAVE/cpRESTORE through (An), (An)+ or -(An) (B4):
+                        -- the word fetched after the operation word was the
+                        -- next instruction's - the PC back to it (cp_bcc)
+                        next_micro_state_c <= cp_bcc;
+                    ELSIF cp_ss = '1' THEN
+                        next_micro_state_c <= cp_done;
+                    ELSIF cp_prim(15) = '1' THEN
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00000";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_rspw;
+                    ELSE
+                        next_micro_state_c <= cp_done;
+                    END IF;
+
+                WHEN cp_pcw =>
+                    -- the PC in flight; then the same primitive again
+                    setstate <= "01";
+                    next_micro_state_c <= cp_dsp;
+
+                WHEN cp_xa =>
+                    -- the acknowledge in flight: the exception, its vector
+                    -- from the primitive; take mid-instruction's frame is $9
+                    trap_cp <= '1';
+                    IF cp_prim(8) = '1' THEN
+                        trap_cp9 <= '1';
+                    END IF;
+                    trapmake <= '1';
+
+                WHEN cp_bcc =>
+                    -- cpBcc.W taken (4.2): PC := the displacement word's
+                    -- address + the displacement; cpSAVE/cpRESTORE with no
+                    -- extension word: PC := that word's address (B4)
+                    -- cpBcc.L: the displacement's two words; cpDBcc: from its
+                    -- displacement word's address, two past this base (B3)
+                    cp_br_sel <= '1';
+                    IF cp_ss = '1' THEN
+                        NULL;
+                    ELSIF fline_opcode_latch(8 downto 6) = "011" THEN
+                        cp_br_disp <= pmmu_brief & cp_w;
+                    ELSIF fline_opcode_latch(8 downto 6) = "001" THEN
+                        cp_br_disp <= ((31 downto 16 => cp_w(15)) & cp_w) + 2;
+                    ELSE
+                        cp_br_disp(31 downto 16) <= (others => pmmu_brief(15));
+                        cp_br_disp(15 downto 0) <= pmmu_brief;
+                    END IF;
+                    skipFetch <= '1';
+                    TG68_PC_brw <= '1';
+                    setstate <= "00";
+                    next_micro_state_c <= nop;
+
+                WHEN cp_done =>
+                    -- the instruction ends: the PC is past its words.  A
+                    -- fetch is scheduled and the retire waits for it (nop):
+                    -- retiring now, on an idle beat, would take the next
+                    -- opcode from the prefetch buffer - still the second
+                    -- word this instruction consumed.
+                    setstate <= "00";
+                    next_micro_state_c <= nop;
+
+                -- ------------------------------------------------------------
+                -- cpSAVE and cpRESTORE (7d stage B4; UM 10.2.3, Figs. 10-16
+                -- and 10-18; docs/cp030_mpu_protocol.md section 8).  No
+                -- primitives: the save or restore CIR answers with a format
+                -- word (cp_prim), and the frame moves through the B2
+                -- transfer loop a long at a time - a save's from the operand
+                -- CIR to memory from its last long down, a restore's from
+                -- memory to the operand CIR from its first long up.
+                WHEN cp_fmtw =>
+                    -- the save or restore CIR read in flight; cp_prim takes it
+                    -- (cpSAVE's first read is the initiating access: a bus
+                    -- error on it is the F-line, B5)
+                    setstate <= "01";
+                    IF cp_nocp = '1' THEN
+                        trap_1111 <= '1';
+                        trapmake <= '1';
+                    ELSE
+                        next_micro_state_c <= cp_fmt;
+                    END IF;
+
+                WHEN cp_fmt =>
+                    setstate <= "01";
+                    IF cp_irq_take = '1' THEN
+                        -- cpSAVE not ready with an interrupt pending: taken
+                        -- with frame $0 at the operation word, the RTE
+                        -- starting cpSAVE again (10.2.3.2.2, 10.5.2.6; B3)
+                        next_micro_state_c <= cp_irq;
+                    ELSIF cp_prim(15 downto 8) = x"01" THEN
+                        -- not ready, come again: read the same CIR again (a
+                        -- restore services no interrupts)
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "001" & fline_opcode_latch(6) & '0';
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_fmtw;
+                    ELSIF (cp_prim(15 downto 12) = "0000" AND cp_prim(11 downto 8) /= "0000") OR cp_badlen = '1' THEN
+                        -- invalid ($02) or reserved ($03-$0F) - or valid with
+                        -- a length that is not a multiple of four, checked
+                        -- only now for a restore (10.5.2.7): AB ($0001 to
+                        -- the control CIR), then the format error
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00010";
+                        cp_wdata <= x"00000001";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_ferr;
+                    ELSIF fline_opcode_latch(6) = '0' THEN
+                        next_micro_state_c <= cp_eat;      -- a save: the EA, then the frame
+                    ELSIF cp_prim(15 downto 8) = x"00" THEN
+                        next_micro_state_c <= cp_fin;      -- a restore of the empty frame: done
+                    ELSE
+                        next_micro_state_c <= cp_xfr;      -- a restore: the frame, as many bytes as memory's copy says
+                    END IF;
+
+                WHEN cp_ferr =>
+                    -- the abort in flight: the format error, vector 14, frame
+                    -- $0 at the operation word - an RTE restarts the
+                    -- instruction (10.5.2.7)
+                    trap_cp <= '1';
+                    trap_cpfmt <= '1';
+                    trapmake <= '1';
+
+                WHEN cp_ssea =>
+                    -- the effective address is cp_ea: a save writes the
+                    -- format word there - the whole first long, its reserved
+                    -- word 0 (Fig. 10-14) - and a restore reads it
+                    cp_mem_next <= '1';
+                    datatype <= "10";
+                    set_datatype <= "10";
+                    IF fline_opcode_latch(6) = '0' THEN
+                        cp_wdata <= cp_prim & x"0000";
+                        setstate <= "11";
+                        next_micro_state_c <= cp_sfw;
+                    ELSE
+                        setstate <= "10";
+                        next_micro_state_c <= cp_rfr;
+                    END IF;
+
+                WHEN cp_sfw =>
+                    -- the format word in flight; cp_ea moves to the frame's
+                    -- last long, then the transfer loop
+                    setstate <= "01";
+                    next_micro_state_c <= cp_xfr;
+
+                WHEN cp_rfr =>
+                    -- the format word's read in flight; cp_data takes it
+                    setstate <= "01";
+                    next_micro_state_c <= cp_rfw;
+
+                WHEN cp_rfw =>
+                    -- the format word to the restore CIR ($06): the
+                    -- initiating access
+                    cp_cir_next <= '1';
+                    cp_cir_off <= "00110";
+                    cp_wdata <= x"0000" & cp_data(31 downto 16);
+                    datatype <= "01";
+                    set_datatype <= "01";
+                    setstate <= "11";
+                    next_micro_state_c <= cp_rfww;
+
+                WHEN cp_rfww =>
+                    -- the write in flight - the initiating access: a bus
+                    -- error on it is the F-line (B5); then read the restore
+                    -- CIR back
+                    IF cp_nocp = '1' THEN
+                        setstate <= "01";
+                        trap_1111 <= '1';
+                        trapmake <= '1';
+                    ELSE
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00110";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_fmtw;
+                    END IF;
+
+                -- ------------------------------------------------------------
+                -- A conditional's completion (7d stage B3; UM 10.2.2, docs/
+                -- cp030_mpu_protocol.md 4.2-4.5): the dialog has ended with a
+                -- null primitive, CA = 0, its TF in cp_prim(0).  scanPC (the
+                -- kernel's PC) is past the condition word - cpBcc's past its
+                -- displacement's first word - and the MPU consumes what
+                -- follows itself.
+                WHEN cp_cond =>
+                    setstate <= "01";
+                    IF fline_opcode_latch(8 downto 6) = "010" THEN
+                        -- cpBcc.W: the displacement came with the operation word
+                        IF cp_prim(0) = '1' THEN
+                            next_micro_state_c <= cp_bcc;
+                        ELSE
+                            next_micro_state_c <= cp_done;
+                        END IF;
+                    ELSIF fline_opcode_latch(8 downto 6) = "011" OR fline_opcode_latch(5 downto 3) = "001" THEN
+                        -- cpBcc.L: the displacement's second word; cpDBcc:
+                        -- its displacement (cp_w)
+                        setstate <= "00";
+                        next_micro_state_c <= cp_dlw;
+                    ELSIF cp_scc = '1' THEN
+                        next_micro_state_c <= cp_eat;     -- cpScc: the destination
+                    ELSIF fline_opcode_latch(2 downto 0) = "100" THEN
+                        next_micro_state_c <= cp_trp;     -- cpTRAPcc, no operand
+                    ELSE
+                        setstate <= "00";               -- cpTRAPcc: past the operand words
+                        next_micro_state_c <= cp_tsk;
+                    END IF;
+
+                WHEN cp_dlw =>
+                    -- the word in flight; cp_w takes it
+                    setstate <= "01";
+                    IF fline_opcode_latch(8 downto 6) = "011" THEN
+                        IF cp_prim(0) = '1' THEN
+                            next_micro_state_c <= cp_bcc;
+                        ELSE
+                            next_micro_state_c <= cp_done;
+                        END IF;
+                    ELSIF cp_prim(0) = '1' THEN
+                        next_micro_state_c <= cp_done;    -- cpDBcc, true: the next instruction
+                    ELSE
+                        next_micro_state_c <= cp_db;
+                    END IF;
+
+                WHEN cp_db =>
+                    -- cpDBcc, false: Dn.W - 1 (at this edge); on to the
+                    -- displacement's target unless it was 0 (now -1)
+                    setstate <= "01";
+                    IF cp_read_data(15 downto 0) = x"0000" THEN
+                        next_micro_state_c <= cp_done;
+                    ELSE
+                        next_micro_state_c <= cp_bcc;
+                    END IF;
+
+                WHEN cp_tsk =>
+                    -- a cpTRAPcc operand word in flight; .L has two
+                    setstate <= "01";
+                    IF fline_opcode_latch(2 downto 0) = "011" AND cp_half = '0' THEN
+                        setstate <= "00";
+                        next_micro_state_c <= cp_tsk;
+                    ELSE
+                        next_micro_state_c <= cp_trp;
+                    END IF;
+
+                WHEN cp_trp =>
+                    -- cpTRAPcc: TF = 1 traps (vector 7, frame $2: the next
+                    -- instruction, this one's address; UM 10.2.2.4)
+                    setstate <= "01";
+                    IF cp_prim(0) = '1' THEN
+                        trap_cptrap <= '1';
+                        trapmake <= '1';
+                    ELSE
+                        next_micro_state_c <= cp_done;
+                    END IF;
+
+                WHEN cp_sccd =>
+                    -- cpScc to Dn: the low byte, at this edge
+                    setstate <= "01";
+                    next_micro_state_c <= cp_done;
+
+                -- ------------------------------------------------------------
+                -- Frame $9 (B3; UM Fig. 10-43): the three fields above the
+                -- format word, highest first - tempEA, the internal register
+                -- with the operation word, the instruction's address - then
+                -- trap0-trap2 stack the format word, scanPC and SR as for any
+                -- frame (cp_f9 selects the format and scanPC there).
+                WHEN cp9a =>
+                    IF exec(changeMode) = '1' THEN
+                        -- entry from the user state has just loaded A7: one
+                        -- cycle before the first push, as trap00 waits
+                        next_micro_state_c <= cp9a;
+                        setstackaddr <= '1';
+                        setstate <= "01";
+                    ELSE
+                        set(presub) <= '1';
+                        setstackaddr <= '1';
+                        setstate <= "11";
+                        datatype <= "10";
+                        next_micro_state_c <= cp9b;
+                    END IF;
+
+                WHEN cp9b =>
+                    set(presub) <= '1';
+                    setstackaddr <= '1';
+                    setstate <= "11";
+                    datatype <= "10";
+                    next_micro_state_c <= cp9c;
+
+                WHEN cp9c =>
+                    set(presub) <= '1';
+                    setstackaddr <= '1';
+                    setstate <= "11";
+                    datatype <= "10";
+                    next_micro_state_c <= trap0;
+
+                -- RTE of frame $9 (8.1.13): its fields are back (cp_rte_pc,
+                -- cp_rte_iw, cp_tea; the PC is scanPC) and load the dialog's
+                -- context at this edge; then the response CIR is read again.
+                -- A cpBcc's scanPC is the displacement's first word, which
+                -- the dialog holds as the context's second word: fetched
+                -- again, it puts the PC where the dialog left it.
+                WHEN cp_rte =>
+                    setstate <= "01";
+                    next_micro_state_c <= cp_rtef;
+
+                WHEN cp_rtef =>
+                    IF fline_opcode_latch(8 downto 7) = "01" THEN
+                        setstate <= "00";
+                    ELSE
+                        setstate <= "01";
+                    END IF;
+                    next_micro_state_c <= cp_rsp;
+
+                -- An interrupt at a dialog's service point (cp_irq_take): the
+                -- boundary's dispatch is under way (interrupt, trap_interrupt;
+                -- its int1 set before this CASE and left standing), frame $9
+                -- or, for cpSAVE, $0 at the operation word.  Without it (the
+                -- level has gone), the CIR is read again.
+                WHEN cp_irq =>
+                    IF interrupt = '1' AND trap_interrupt = '1' THEN
+                        NULL;
+                    ELSIF fline_opcode_latch(8 downto 6) = "100" THEN
+                        cp_cir_next <= '1';
+                        cp_cir_off <= "00100";
+                        datatype <= "01";
+                        set_datatype <= "01";
+                        setstate <= "10";
+                        next_micro_state_c <= cp_fmtw;
+                    ELSE
+                        setstate <= "01";
+                        next_micro_state_c <= cp_rsp;
+                    END IF;
+
+                -- A bus error after the initiating access (B5c): the dialog
+                -- stopped at the faulted beat; the boundary's dispatch runs
+                -- from here (setinterrupt, the berr states, a long frame
+                -- carrying the dialog - cp_bfr), its dispatch set before this
+                -- CASE and left standing.
+                WHEN cp_bf =>
+                    IF interrupt = '1' AND (trap_berr = '1' OR trap_mmu_berr = '1') THEN
+                        NULL;
+                    ELSE
+                        setstate <= "01";
+                        next_micro_state_c <= cp_bf;
+                    END IF;
+
+                -- RTE of a dialog's bus fault frame (B5c): the dialog's state
+                -- loads at this edge, then the faulted beat goes out again
+                -- (the PC, from the frame, is its fetch address or scanPC)
+                WHEN cp_rsm =>
+                    setstate <= "01";
+                    next_micro_state_c <= cp_rsm2;
+
+                WHEN cp_rsm2 =>
+                    cp_cir_next <= cp_bk_cir;
+                    cp_mem_next <= cp_bk_mem;
+                    cp_cir_off <= cp_bk_off;
+                    cp_wdata <= cp_bk_wd;
+                    datatype <= cp_bk_dt;
+                    set_datatype <= cp_bk_dt;
+                    setstate <= cp_bk_ss;
+                    next_micro_state_c <= cp_st_dec(cp_bk_st);
+
                 WHEN pmove_decode =>		-- PMMU instruction dispatch based on extension word
                     setstate <= "01";       -- Suppress fetch during dispatch (PC already at +4)
                     set(update_FC) <= '1';  -- Ensure FC reflects supervisor mode
                     
                     -- F-Line Context: Use pmmu_brief for stable values
-                    IF (pmmu_brief(15 downto 13) = "000" AND (pmmu_brief(14 downto 10) = "00010" OR pmmu_brief(14 downto 10) = "00011")) OR  -- TT0/TT1
+                    -- A force-completed extension fetch deliberately leaves the
+                    -- context invalid. Do not decode the previous brief while the
+                    -- PMMU fault is moving into exception dispatch.
+                    IF fline_context_valid = '0' AND mmu_restart_active = '1' THEN
+                        -- KNOWN ISSUES 40 (cp_decode's twin): the extension word's fetch faulted - end through nop
+                        -- (setendOPC excludes pmove_decode) so the bus error dispatches
+                        next_micro_state_c <= nop;
+                    ELSIF fline_context_valid = '0' THEN
+                        next_micro_state_c <= pmove_decode;
+                    ELSIF (pmmu_brief(15 downto 13) = "000" AND (pmmu_brief(14 downto 10) = "00010" OR pmmu_brief(14 downto 10) = "00011")) OR  -- TT0/TT1
                         (pmmu_brief(15 downto 13) = "010" AND (pmmu_brief(14 downto 10) = "10000" OR pmmu_brief(14 downto 10) = "10010" OR pmmu_brief(14 downto 10) = "10011")) OR  -- TC/SRP/CRP
                         (pmmu_brief(15 downto 13) = "011" AND pmmu_brief(14 downto 10) = "11000" ) THEN  --MMUSR
                         
@@ -7953,31 +11959,50 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         -- Extension word validation per MC68030 UM:
                         -- Bits 7:0 must be zero (reserved). FD+Read is illegal (PMOVEFD is write-only).
                         -- MMUSR: FD must always be zero (both read and write).
+                        -- A 68851 has no TT0/TT1: A/UX reads TT0 to tell a 68030
+                        -- from a 68020 and 68851, and must take the F-line here.
                         IF pmmu_brief(7 downto 0) /= "00000000" OR
                            (pmmu_brief(9) = '1' AND pmmu_brief(8) = '1') OR
-                           (pmmu_brief(14 downto 10) = "11000" AND pmmu_brief(8) = '1') THEN
+                           (pmmu_brief(14 downto 10) = "11000" AND pmmu_brief(8) = '1') OR
+                           (m851 = '1' AND pmmu_brief(15 downto 13) = "000") THEN
                              -- WinUAE op_illg routes invalid F-line forms to vector 11.
                              trap_1111 <= '1';
                              trapmake <= '1';
                         -- BUG #377 FIX: Use pmmu_opcode (latched F-line opcode) instead of opcode!
                         -- By pmove_decode time, opcode may have been overwritten by prefetch.
                         -- fline_opcode_latch preserves the original F-line opcode EA mode bits.
-		                        -- PDF candidate: PMOVE allows Dn for 32/16-bit MMU registers.
-		                        -- An, auto inc/dec, PC-relative, immediate, and CRP/SRP via Dn
-		                        -- are invalid F-line instructions.
-		                        ELSIF (pmmu_opcode(5 downto 3)="001") OR
-		                              (pmmu_opcode(5 downto 3)="000" AND
-		                               (pmmu_brief(14 downto 10)="10010" OR pmmu_brief(14 downto 10)="10011")) OR
+		                        -- WinUAE mmu_op30_invea(): Dn, An, (An)+, -(An), immediate, and
+		                        -- PC-relative are ALL invalid F-line PMOVE forms, uniformly for
+		                        -- every MMU register (TC/TT0/TT1/MMUSR included, not just CRP/SRP).
+		                        -- The EA mode check alone determines legality; the register
+		                        -- selector (pmmu_brief) is irrelevant to this check.
+		                        ELSIF m851 = '0' AND
+		                             ((pmmu_opcode(5 downto 3)="000") OR
+		                              (pmmu_opcode(5 downto 3)="001") OR
 		                              (pmmu_opcode(5 downto 3)="011") OR
 		                              (pmmu_opcode(5 downto 3)="100") OR
 		                              (pmmu_opcode(5 downto 3)="111" and pmmu_opcode(2)='1') OR
-		                              (pmmu_opcode(5 downto 3)="111" and pmmu_opcode(2 downto 1)="01") THEN
+		                              (pmmu_opcode(5 downto 3)="111" and pmmu_opcode(2 downto 1)="01")) THEN
 		                             -- Invalid PMOVE EA mode: F-line per WinUAE op_illg.
+		                             trap_1111 <= '1';
+		                             trapmake <= '1';
+		                        -- The 68851 (MC68851UM 6.2, PMOVE) also takes Dn and An
+		                        -- for its registers of 32 bits or fewer (TC, PSR here,
+		                        -- not CRP/SRP), (An)+ and -(An) for all, and #imm as a
+		                        -- source.  Here #imm is TC only (the one A/UX loads),
+		                        -- and PC-relative sources stay F-line: neither is used.
+		                        ELSIF m851 = '1' AND
+		                             (((pmmu_opcode(5 downto 3)="000" OR pmmu_opcode(5 downto 3)="001") AND
+		                               (pmmu_brief(14 downto 10)="10010" OR pmmu_brief(14 downto 10)="10011")) OR
+		                              (pmmu_opcode(5 downto 3)="111" AND pmmu_opcode(2 downto 0)="100" AND
+		                               (pmmu_brief(9)='1' OR pmmu_brief(14 downto 10)/="10000")) OR
+		                              (pmmu_opcode(5 downto 3)="111" AND pmmu_opcode(2 downto 1)="01") OR
+		                              (pmmu_opcode(5 downto 3)="111" AND pmmu_opcode(2 downto 0)>"100")) THEN
 		                             trap_1111 <= '1';
 		                             trapmake <= '1';
 		                        ELSE
 	                             -- Valid EA modes:
-	                             -- Dn for 32/16-bit regs, (An), (d16,An), (d8,An,Xn), (xxx).W, (xxx).L
+	                             -- (An), (d16,An), (d8,An,Xn), (xxx).W, (xxx).L
 	                             set(ea_build) <= '1';
                              IF pmmu_brief(14 downto 10) = "11000" THEN
                                  datatype <= "01"; -- Word for MMUSR
@@ -7988,8 +12013,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              -- Transition based on EA mode.
                              -- BUG #377 FIX: Use pmmu_opcode throughout (fline_opcode_latch)
                              CASE pmmu_opcode(5 downto 3) IS
-	                                    WHEN "000" =>
-	                                        -- Dn direct PMOVE for TC/TT0/TT1/MMUSR.
+	                                    WHEN "000" | "001" =>
+	                                        -- Dn (and An) direct PMOVE: only the 68851 gets here.
 	                                        set(ea_build) <= '0';
 	                                        IF pmmu_brief(14 downto 10) = "11000" THEN
 	                                            datatype <= "01"; -- Word for MMUSR
@@ -8003,15 +12028,15 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 	                                            set(pmmu_rd) <= '1';
 	                                            set(Regwrena) <= '1';
 	                                            setstate <= "01";
-	                                            next_micro_state <= pmmu_dn_read_wait;
+	                                            next_micro_state_c <= pmmu_dn_read_wait;
 	                                        ELSE
 	                                            -- Dn -> MMU
 	                                            set_exec(pmmu_wr) <= '1';
 	                                            setstate <= "01";
-	                                            next_micro_state <= idle;
+	                                            next_micro_state_c <= idle;
 	                                        END IF;
-	                                    WHEN "010" =>
-	                                        -- (An). Per BUG #398 FIX,
+	                                    WHEN "010" | "011" | "100" =>
+	                                        -- (An), and the 68851's (An)+ and -(An). Per BUG #398 FIX,
                                         -- clear ea_build for simple modes so the
                                         -- generic EA decoder does not re-fire
                                         -- presub at pmove_*_to_*_hi. Postadd for
@@ -8030,7 +12055,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                             END IF;
                                             IF pmmu_opcode(2 downto 0)="111" THEN set(use_SP)<='1'; END IF;
                                             setstate <= "01";
-                                            next_micro_state <= pmove_mmu_to_mem_hi;
+                                            next_micro_state_c <= pmove_mmu_to_mem_hi;
                                         ELSE
                                             -- Memory -> MMU
                                             set(ea_data_OP1) <= '1';
@@ -8046,13 +12071,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                                 set(longaktion) <= '1';  -- All except MMUSR (16-bit)
                                             END IF;
                                             setstate <= "10";
-                                            next_micro_state <= pmove_mem_to_mmu_hi;
+                                            next_micro_state_c <= pmove_mem_to_mmu_hi;
                                         END IF;
                                     WHEN "101" =>
                                         -- (d16,An): Displacement word was fetched during pmove_decode
                                         -- Route to PMMU-specific state that uses fline_opcode_latch/pmmu_brief
                                         setstate <= "01";
-                                        next_micro_state <= pmmu_ld_dAn1;
+                                        next_micro_state_c <= pmmu_ld_dAn1;
                                     WHEN "110" =>
                                         -- (d8,An,Xn): EA brief word was fetched during the
                                         -- state="00" bus cycle that ran alongside pmove_decode.
@@ -8062,7 +12087,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                         -- is latched from last_opc_read in the clocked process
                                         -- (search: "pmmu_ld_AnXn1 brief latch").
                                         setstate <= "01";
-                                        next_micro_state <= pmmu_ld_AnXn1;
+                                        next_micro_state_c <= pmmu_ld_AnXn1;
                                     WHEN "111" =>
                                         -- BUG #387 FIX: Override ea_build for mode "111" (absolute)
                                         -- pmmu_ld_nn is self-contained and handles address loading
@@ -8076,14 +12101,16 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                             -- (xxx).W: Address fetched during pmove_decode
                                             -- Route to PMMU-specific state that uses fline_opcode_latch/pmmu_brief
                                             setstate <= "01";
-                                            next_micro_state <= pmmu_ld_nn;
-                                        ELSIF pmmu_opcode(2 downto 0) = "001" THEN
+                                            next_micro_state_c <= pmmu_ld_nn;
+                                        ELSIF pmmu_opcode(2 downto 0) = "001" OR pmmu_opcode(2 downto 0) = "100" THEN
                                             -- (xxx).L: addr_hi fetched during pmove_decode, need state="00" to fetch addr_lo
                                             -- Route to PMMU-specific state that uses fline_opcode_latch/pmmu_brief
                                             -- Override the default setstate="01" (line 6147) - we need a bus
                                             -- cycle to fetch the second address word.
+                                            -- The 68851's PMOVE #imm,TC fetches its two data words the
+                                            -- same way; pmmu_ld_nn then writes them to TC.
                                             setstate <= "00";
-                                            next_micro_state <= pmmu_ld_nn;
+                                            next_micro_state_c <= pmmu_ld_nn;
                                         ELSE
                                             -- Invalid (xxx) sub-mode for PMOVE: F-line per WinUAE.
                                             trap_1111 <= '1';
@@ -8124,25 +12151,25 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                  WHEN "010" =>
                                      -- (An): EA is register value, goes directly to pload1
                                      setstate <= "01";
-                                     next_micro_state <= pload1;
+                                     next_micro_state_c <= pload1;
                                  WHEN "101" =>
                                      -- (d16,An): Route through PMMU EA builder for displacement
                                      setstate <= "01";
-                                     next_micro_state <= pmmu_ld_dAn1;
+                                     next_micro_state_c <= pmmu_ld_dAn1;
                                  WHEN "110" =>
                                      -- (d8,An,Xn): Route through PMMU EA builder for index
                                      setstate <= "01";
-                                     next_micro_state <= pmmu_ld_AnXn1;
+                                     next_micro_state_c <= pmmu_ld_AnXn1;
                                  WHEN "111" =>
                                      -- Absolute addressing
                                      IF pmmu_opcode(2 downto 0) = "000" THEN
                                          -- (xxx).W: Address word already fetched
                                          setstate <= "01";
-                                         next_micro_state <= pmmu_ld_nn;
+                                         next_micro_state_c <= pmmu_ld_nn;
                                      ELSIF pmmu_opcode(2 downto 0) = "001" THEN
                                          -- (xxx).L: Need state="00" to fetch second address word
                                          setstate <= "00";
-                                         next_micro_state <= pmmu_ld_nn;
+                                         next_micro_state_c <= pmmu_ld_nn;
                                      ELSE
                                          -- Invalid PLOAD (xxx) sub-mode: F-line per WinUAE.
                                          trap_1111 <= '1';
@@ -8154,15 +12181,21 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                      trapmake <= '1';
                              END CASE;
                         END IF;
-                    ELSIF pmmu_brief(15 downto 13) = "001" AND (pmmu_brief(12 downto 10) = "001" OR pmmu_brief(12 downto 10) = "100" OR pmmu_brief(12 downto 10) = "110") THEN
+                    ELSIF pmmu_brief(15 downto 13) = "001" AND (pmmu_brief(12 downto 10) = "001" OR pmmu_brief(12 downto 10) = "100" OR pmmu_brief(12 downto 10) = "110" OR
+                          (m851 = '1' AND (pmmu_brief(12 downto 10) = "101" OR pmmu_brief(12 downto 10) = "111"))) THEN
                         -- PFLUSH
 	                        -- MC68030 implements only PFLUSHA, PFLUSH <fc>,#mask and
 	                        -- PFLUSH <fc>,#mask,<ea>. WinUAE decodes the full mode field
 	                        -- as brief(12:8): 00100, 10000, and 11000 are valid.
 	                        -- For PFLUSHA (mode 001), the mask field must be 0000 and
 	                        -- the FC selector must be 00000.
+	                        -- The 68851 adds PFLUSHS (modes 101, 111: the shared
+	                        -- entries too, and with SG dropped every entry is
+	                        -- unshared, so they are 100 and 110) and the FC3 mask
+	                        -- bit, brief(8): a 68020 drives no FC3, so only the
+	                        -- low three bits take part.
 	                        IF (pmmu_brief(12 downto 10) = "001" AND pmmu_brief(9 downto 0) /= "0000000000") OR
-	                           pmmu_brief(9 downto 8) /= "00" THEN
+	                           pmmu_brief(9) /= '0' OR (m851 = '0' AND pmmu_brief(8) /= '0') THEN
 	                             trap_1111 <= '1';
 	                             trapmake <= '1';
                         ELSIF pmmu_brief(12 downto 10) /= "001" AND pmmu_brief(4 downto 3) = "11" THEN
@@ -8173,7 +12206,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              trapmake <= '1';
                         ELSE
                              set_exec(pmmu_pflush) <= '1';
-                             IF pmmu_brief(12 downto 10) = "110" THEN
+                             IF pmmu_brief(12 downto 10) = "110" OR pmmu_brief(12 downto 10) = "111" THEN
                              -- PFLUSH with EA: MC68030 MMU instructions are limited to
                              -- control-alterable addressing modes. That permits
                              -- (An), (d16,An), (d8,An,Xn), (xxx).W, and (xxx).L only.
@@ -8189,20 +12222,20 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                                  CASE pmmu_opcode(5 downto 3) IS
                                      WHEN "010" =>
                                          setstate <= "01";
-                                         next_micro_state <= pflush1;
+                                         next_micro_state_c <= pflush1;
                                      WHEN "101" =>
                                          setstate <= "01";
-                                         next_micro_state <= pmmu_ld_dAn1;
+                                         next_micro_state_c <= pmmu_ld_dAn1;
                                      WHEN "110" =>
                                          setstate <= "01";
-                                         next_micro_state <= pmmu_ld_AnXn1;
+                                         next_micro_state_c <= pmmu_ld_AnXn1;
                                      WHEN "111" =>
                                          IF pmmu_opcode(2 downto 0) = "000" THEN
                                              setstate <= "01";
-                                             next_micro_state <= pmmu_ld_nn;
+                                             next_micro_state_c <= pmmu_ld_nn;
                                          ELSIF pmmu_opcode(2 downto 0) = "001" THEN
                                              setstate <= "00";
-                                             next_micro_state <= pmmu_ld_nn;
+                                             next_micro_state_c <= pmmu_ld_nn;
                                          ELSE
                                              -- Invalid PFLUSH (xxx) sub-mode: F-line per WinUAE.
                                              trap_1111 <= '1';
@@ -8216,9 +12249,18 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              END IF;
                          ELSE
                              setstate <= "01";
-                             next_micro_state <= pflush1;
+                             next_micro_state_c <= pflush1;
                          END IF;
                         END IF;
+                    ELSIF m851 = '1' AND pmmu_brief = x"A000" AND pmmu_opcode(5 downto 3) = "010" THEN
+                        -- The 68851's PFLUSHR (An): flush the root pointer cache
+                        -- entry that matches the 64-bit operand.  With no root
+                        -- pointer cache the ATC is flushed instead (the PMMU
+                        -- takes brief(15:13)="101" as PFLUSHA), and the operand
+                        -- is not read.  Other EA modes are F-line: A/UX uses (A0).
+                        set_exec(pmmu_pflush) <= '1';
+                        setstate <= "01";
+                        next_micro_state_c <= pflush1;
                     ELSIF pmmu_brief(15 downto 13) = "100" THEN
                         -- PTEST
                         -- BUG #393 FIX: Mode-specific dispatch (same as PLOAD fix)
@@ -8245,20 +12287,20 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                              CASE pmmu_opcode(5 downto 3) IS
                                  WHEN "010" =>
                                      setstate <= "01";
-                                     next_micro_state <= ptest1;
+                                     next_micro_state_c <= ptest1;
                                  WHEN "101" =>
                                      setstate <= "01";
-                                     next_micro_state <= pmmu_ld_dAn1;
+                                     next_micro_state_c <= pmmu_ld_dAn1;
                                  WHEN "110" =>
                                      setstate <= "01";
-                                     next_micro_state <= pmmu_ld_AnXn1;
+                                     next_micro_state_c <= pmmu_ld_AnXn1;
                                  WHEN "111" =>
                                      IF pmmu_opcode(2 downto 0) = "000" THEN
                                          setstate <= "01";
-                                         next_micro_state <= pmmu_ld_nn;
+                                         next_micro_state_c <= pmmu_ld_nn;
                                      ELSIF pmmu_opcode(2 downto 0) = "001" THEN
                                          setstate <= "00";
-                                         next_micro_state <= pmmu_ld_nn;
+                                         next_micro_state_c <= pmmu_ld_nn;
                                      ELSE
                                          -- Invalid PTEST (xxx) sub-mode: F-line per WinUAE.
                                          trap_1111 <= '1';
@@ -8307,7 +12349,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         -- Without re-asserting, the LO read defaults to word mode (16-bit only).
                         set(longaktion) <= '1';
                         setstate <= "10"; -- read LOW word from memory
-                        next_micro_state <= pmove_mem_to_mmu_lo;
+                        next_micro_state_c <= pmove_mem_to_mmu_lo;
                     ELSE
                         -- 32-bit register (TC, TT0, TT1, MMUSR) - single transfer complete
                         -- BUG #389 FIX: exec_write_back is cleared in clocked process (line 2684-2694).
@@ -8325,7 +12367,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         END IF;
                         -- BUG #346/360 FIX: Retire with fetch enabled
                         setstate <= "00";
-                        next_micro_state <= idle;
+                        next_micro_state_c <= idle;
                     END IF;
 
 
@@ -8347,7 +12389,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         set(hold_dwr) <= '1';  -- BUG #379 FIX: Hold data during bus write
                         setstate <= "11"; -- write CRP_H/SRP_H (32 bits)
                         set_exec(pmmu_rd) <= '1';  -- Keep PMMU selector active
-                        next_micro_state <= pmove_mmu_to_mem_lo;
+                        next_micro_state_c <= pmove_mmu_to_mem_lo;
                     ELSE
                         -- BUG #9 FIX: Setup write for 32-bit PMMU registers (TC/TT0/TT1) or 16-bit MMUSR
                         -- BUG #92 FIX: MMUSR is 16-bit, not 32-bit! Check register selector.
@@ -8392,7 +12434,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         set(hold_dwr) <= '1';
                         setstate <= "11"; -- write
                         -- BUG #303/353 FIX: Transition to wait state to allow write completion
-                        next_micro_state <= pmmu_dn_read_wait;
+                        next_micro_state_c <= pmmu_dn_read_wait;
                     END IF;
                 WHEN pmove_mmu_to_mem_lo =>
                     -- MMU -> memory write of low part (for CRP/SRP)
@@ -8426,7 +12468,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- retirement during the LO bus write. With idle, setendOPC fires (idle is
                     -- NOT in the exclusion list), latching the brief word as the next opcode.
                     -- pmmu_dn_read_wait IS in the exclusion list, so setendOPC is suppressed.
-                    next_micro_state <= pmmu_dn_read_wait;
+                    next_micro_state_c <= pmmu_dn_read_wait;
 	                WHEN pmove_mem_to_mmu_lo =>
 	                    -- Memory->MMU: Low part read completed; write LOW word to MMU register
                     -- BUG #302 FIX: For (An)+ mode, DON'T use pmmu_addr_inc OR OP1addr.
@@ -8464,7 +12506,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- stays '1', causing subsequent CRP/SRP to reuse stale fline_opcode_latch.
                     -- BUG #389 FIX: exec_write_back cleared in clocked process (same as pmove_mem_to_mmu_hi).
                     setstate <= "00";
-                    next_micro_state <= idle;
+                    next_micro_state_c <= idle;
 
                 -- PMMU instruction implementations
                 WHEN ptest1 =>
@@ -8506,7 +12548,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- so pmmu_ptest_req='0'. Without this guard, ptest1 exits immediately, and the
                     -- PMMU captures the wrong address (pmmu_addr_log_int instead of OP1out).
                     IF exec(pmmu_ptest) = '0' OR pmmu_busy = '1' THEN
-                        next_micro_state <= ptest1;  -- Stay here until request sent and walker completes
+                        next_micro_state_c <= ptest1;  -- Stay here until request sent and walker completes
                     ELSE
                         -- PTEST A-bit support via pmmu_ptest_a control signal
                         IF pmmu_brief(8)='1' THEN
@@ -8523,7 +12565,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         -- state transition to "00" first. Then when setendOPC fires in idle,
                         -- state is already "00" and opcode gets data_read (correct).
                         setstate <= "01";
-                        next_micro_state <= pmmu_dn_read_wait;
+                        next_micro_state_c <= pmmu_dn_read_wait;
                     END IF;
 
                 WHEN pflush1 =>
@@ -8532,8 +12574,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- - brief(12:10)="001": PFLUSHA
                     -- - brief(12:10)="100": PFLUSH <fc>,#mask
                     -- - brief(12:10)="110": PFLUSH <fc>,#mask,<ea>
-                    -- Shared-entry forms (mode 101/111) and FC3 mask usage (brief(8))
-                    -- are 68851-only and are rejected before reaching this state.
+                    -- Shared-entry forms (mode 101/111), FC3 mask usage (brief(8))
+                    -- and PFLUSHR are 68851-only: they reach this state only with m851.
                     -- PMMU module handles the actual ATC flush operation.
                     -- BUG #147 FIX: setstate="01" prevents extra PC increment when exiting pflush1
                     -- Without this, setstate defaults to "00" (fetch), causing PC+2 over-increment
@@ -8545,11 +12587,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- request has actually reached exec(), otherwise the PMMU can see the
                     -- retired fetch path instead of the command EA/FC inputs.
                     IF exec(pmmu_pflush) = '0' OR pmmu_busy = '1' THEN
-                        next_micro_state <= pflush1;
+                        next_micro_state_c <= pflush1;
                     ELSE
                         -- BUG #370 FIX: Use two-phase retirement (same as ptest1)
                         setstate <= "01";
-                        next_micro_state <= pmmu_dn_read_wait;
+                        next_micro_state_c <= pmmu_dn_read_wait;
                     END IF;
 
                 WHEN pload1 =>
@@ -8574,11 +12616,11 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- The guard keeps micro_state=pload1 for one extra cycle, ensuring the PMMU captures
                     -- the correct EA address from OP1out when the edge fires.
                     IF exec(pmmu_pload) = '0' OR pmmu_busy = '1' THEN
-                        next_micro_state <= pload1;  -- Stay here until request sent and walker completes
+                        next_micro_state_c <= pload1;  -- Stay here until request sent and walker completes
                     ELSE
                         -- BUG #370 FIX: Use two-phase retirement (same as ptest1)
                         setstate <= "01";
-                        next_micro_state <= pmmu_dn_read_wait;
+                        next_micro_state_c <= pmmu_dn_read_wait;
                     END IF;
 
                 WHEN pmove_dn_hi =>
@@ -8605,7 +12647,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                         set_exec(pmmu_wr) <= '1';
                     END IF;
                     datatype <= "10"; -- Longword
-                    next_micro_state <= pmove_dn_lo;
+                    next_micro_state_c <= pmove_dn_lo;
 
                 WHEN pmove_dn_lo =>
                     -- Second transfer for 64-bit register (LOW word)
@@ -8626,7 +12668,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     END IF;
                     -- BUG #346/360 FIX: Retire to idle with fetch enabled
                     setstate <= "00";
-                    next_micro_state <= idle;
+                    next_micro_state_c <= idle;
 
                 WHEN pmmu_dn_read_wait =>
                     -- BUG #303/353 FIX: Repurposed as general PMU retirement wait state.
@@ -8636,7 +12678,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- BUG #388 FIX: Check set_exec(pmmu_rd) because set_exec doesn't propagate
                     -- to exec during micro-state transitions (setexecOPC='0'), and set(pmmu_rd)
                     -- doesn't persist across cycles.
-	                    IF exec(pmmu_rd)='1' OR set(pmmu_rd)='1' OR set_exec(pmmu_rd)='1' THEN
+	                    -- SE/30 2026-10-05: the carry is pmmu_rd_carry, a flip-flop.  Reading
+	                    -- set_exec(pmmu_rd) here - this process's own output - made a
+	                    -- combinational latch: the six-node loop STA reported at the CASE
+	                    -- (compile 43), 4.7 ns on the worst clk_sys path.  The previous
+	                    -- clock's value is what the simulation read.
+	                    IF exec(pmmu_rd)='1' OR set(pmmu_rd)='1' OR pmmu_rd_carry='1' THEN
 	                        set_exec(pmmu_rd) <= '1';  -- Persist to idle
 	                        -- PMMU readback writeback is valid only for Dn-mode PMOVE.
 	                        -- Memory-EA PMOVE retires through this state too; writing Regwrena
@@ -8660,10 +12707,10 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
                     -- stage shifts the first post-PFLUSHA opcode fetch by half a cycle and
                     -- breaks immediate-long decode on the following instruction.
                     setstate <= "00";
-                    IF exec(pmmu_rd)='1' OR set(pmmu_rd)='1' OR set_exec(pmmu_rd)='1' THEN
-                        next_micro_state <= idle;
+                    IF exec(pmmu_rd)='1' OR set(pmmu_rd)='1' OR pmmu_rd_carry='1' THEN
+                        next_micro_state_c <= idle;
                     ELSE
-                        next_micro_state <= idle;
+                        next_micro_state_c <= idle;
                     END IF;
 
 				WHEN movep1 =>		-- MOVEP d(An)
@@ -8679,7 +12726,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					ELSE
 						setstate <= "11";
 					END IF;
-					next_micro_state <= movep2;
+					next_micro_state_c <= movep2;
 				WHEN movep2 =>		
 					IF opcode(6)='1' THEN
 						set(mem_addsub) <= '1';	
@@ -8690,7 +12737,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					ELSE
 						setstate <= "11";
 					END IF;
-					next_micro_state <= movep3;
+					next_micro_state_c <= movep3;
 				WHEN movep3 =>		
 					IF opcode(6)='1' THEN
 						set(mem_addsub) <= '1';	
@@ -8701,7 +12748,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						ELSE
 							setstate <= "11";
 						END IF;
-						next_micro_state <= movep4;
+						next_micro_state_c <= movep4;
 					ELSE	
 						datatype <= "01";		--Word
 					END IF;
@@ -8711,7 +12758,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					ELSE
 						setstate <= "11";
 					END IF;
-					next_micro_state <= movep5;
+					next_micro_state_c <= movep5;
 				WHEN movep5 =>		
 					datatype <= "10";		--Long
 					
@@ -8722,14 +12769,14 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set_rot_cnt <= "011110";
 					END IF;
 					setstate <="01";
-					next_micro_state <= mul2;
+					next_micro_state_c <= mul2;
 				WHEN mul2	=>		-- mulu
 					setstate <="01";
 					IF rot_cnt="00001" THEN
-						next_micro_state <= mul_end1;
+						next_micro_state_c <= mul_end1;
 
 					ELSE	
-						next_micro_state <= mul2;
+						next_micro_state_c <= mul2;
 					END IF;
 				WHEN mul_end1	=>		-- mulu
 					IF opcode(15)='0' THEN
@@ -8742,7 +12789,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set(write_lowlong) <= '1';
 						IF sndOPC(10)='1' THEN
 							setstate <="01";
-							next_micro_state <= mul_end2;
+							next_micro_state_c <= mul_end2;
 						END IF;	
 						set(Regwrena) <= '1';
 					END IF;
@@ -8755,15 +12802,20 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 
 				WHEN div1	=>		-- divu
 					setstate <="01";
-					next_micro_state <= div2;
+					next_micro_state_c <= div2;
 				WHEN div2	=>		-- divu
-					IF (OP2out(31 downto 16)=x"0000" OR opcode(15)='1' OR DIV_Mode=0) AND OP2out(15 downto 0)=x"0000" THEN		--div zero
-						set_Z_error <= '1';
+					IF mmu_restart_active='1' THEN
+						-- KNOWN ISSUES 36: the operand's read faulted - the instruction ends here (setstate "00", idle) and the bus
+						-- error dispatches; a zero divisor from its garbage would trap first (set_Z_error is set after the squash above)
 					ELSE
-						next_micro_state <= div3;
+						IF (OP2out(31 downto 16)=x"0000" OR opcode(15)='1' OR DIV_Mode=0) AND OP2out(15 downto 0)=x"0000" THEN		--div zero
+							set_Z_error <= '1';
+						ELSE
+							next_micro_state_c <= div3;
+						END IF;
+						set(ld_rot_cnt) <= '1';
+						setstate <="01";
 					END IF;
-					set(ld_rot_cnt) <= '1'; 
-					setstate <="01";
 				WHEN div3	=>		-- divu
 					IF opcode(15)='1' OR DIV_Mode=0 THEN
 						set_rot_cnt <= "001101";
@@ -8771,13 +12823,13 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 						set_rot_cnt <= "011101";
 					END IF;
 					setstate <="01";
-					next_micro_state <= div4;
+					next_micro_state_c <= div4;
 				WHEN div4	=>		-- divu
 					setstate <="01";
 					IF rot_cnt="00001" THEN
-						next_micro_state <= div_end1;
+						next_micro_state_c <= div_end1;
 					ELSE	
-						next_micro_state <= div4;
+						next_micro_state_c <= div4;
 					END IF;
 				WHEN div_end1	=>		-- divu
 					IF z_error='0' AND set_V_Flag='0' THEN
@@ -8786,7 +12838,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 					IF opcode(15)='0' AND (DIV_Mode=1 OR DIV_Mode=2) THEN
 						dest_2ndLbits <= '1';
 						set(write_reminder) <= '1';
-						next_micro_state <= div_end2;
+						next_micro_state_c <= div_end2;
 						setstate <="01";
 					END IF;
 					set(opcDIVU) <= '1';
@@ -8819,6 +12871,24 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 			-- instruction's decode (set signals overriding MOVEA, etc).
 			IF moves_active = '1' AND (micro_state = moves0 OR micro_state = moves1 OR moves_writeback_pending = '1') THEN
 				set(no_Flags) <= '1';
+			END IF;
+			-- A coprocessor dialog's beat ending in a bus error (7d B5c):
+			-- whatever the state meant to do next, nothing - no new beat, no
+			-- trap; cp_bf dispatches the bus error from here
+			IF cp_bf_now = '1' THEN
+				-- (next_micro_state takes cp_bf outside this process: below)
+				setstate <= "01";
+				cp_cir_next <= '0';
+				cp_mem_next <= '0';
+				trapmake <= '0';
+				trap_1111 <= '0';
+				trap_cp <= '0';
+				trap_cp9 <= '0';
+				trap_cppv <= '0';
+				trap_cpfmt <= '0';
+				trap_cptrap <= '0';
+				cp_br_sel <= '0';
+				TG68_PC_brw <= '0';
 			END IF;
 		END PROCESS;
 
@@ -8863,10 +12933,18 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 		    --   Bit 13: WA - Write Allocate (sticky)
 		    -- Self-clearing bits MUST be written to trigger cache_inv_req
 		    -- They auto-clear on the next clkena_lw cycle
-		    CACR(4 downto 0) <= reg_QA(4 downto 0);   -- EI, FI, CEI, CI, IBE
-		    CACR(7 downto 5) <= (others => '0');       -- Reserved bits
-		    CACR(13 downto 8) <= reg_QA(13 downto 8); -- ED, FD, CED, CD, DBE, WA
-		    CACR(31 downto 14) <= (others => '0');     -- Reserved bits
+		    if CPU020 = 1 then
+		      -- The 68020's CACR: E, F, CE, C only, so no burst and
+		      -- no data cache; ED reads back 0, as software that
+		      -- tells a 020 from a 030 by setting it expects.
+		      CACR <= (others => '0');
+		      CACR(3 downto 0) <= reg_QA(3 downto 0);
+		    else
+		      CACR(4 downto 0) <= reg_QA(4 downto 0);   -- EI, FI, CEI, CI, IBE
+		      CACR(7 downto 5) <= (others => '0');       -- Reserved bits
+		      CACR(13 downto 8) <= reg_QA(13 downto 8); -- ED, FD, CED, CD, DBE, WA
+		      CACR(31 downto 14) <= (others => '0');     -- Reserved bits
+		    end if;
 		  when X"800" => USP <= reg_QA; -- BUG #18: USP -- 68010+
 		  when X"801" => VBR <= reg_QA; -- 68010+
 		  when X"802" => CAAR <= reg_QA; -- CAAR -- 68020+
@@ -8897,13 +12975,32 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
         MSP <= regfile(15);  -- M 1->0: save old A7 (was MSP) to MSP shadow
       end if;
     end if;
+    -- STOP #imm companion shadow save (set_stop path). Mirrors the A7 load
+    -- in the regfile process: save the outgoing A7 to the shadow it was
+    -- aliasing before STOP's new M selects the other stack.
+    if cpu(1)='1' and preSVmode='1' and set_stop='1' and data_read(13)='1' and data_read(12) /= FlagsSR(4) then
+      if data_read(12) = '1' then
+        ISP <= regfile(15);  -- M 0->1: save old A7 (was ISP) to ISP shadow
+      else
+        MSP <= regfile(15);  -- M 1->0: save old A7 (was MSP) to MSP shadow
+      end if;
+    end if;
     -- Auto-clear self-clearing command bits after they've been set
     -- MC68030 spec: bits 2 (CEI), 3 (CI), 10 (CED), 11 (CD) are self-clearing
-    if CACR(2) = '1' or CACR(3) = '1' or CACR(10) = '1' or CACR(11) = '1' then
-      CACR(2) <= '0';   -- Clear CEI (Clear Entry in Instruction Cache)
+    -- BUG #453 FIX: clear ONLY the bit whose operation the priority encoder
+    -- (cache_op_scope/cache_op_cache process) emitted this cycle - same
+    -- priority order CI > CD > CEI > CED. Previously one write of CACR $0808
+    -- (CI+CD, exactly what AmigaOS CacheClearU issues on 030) wiped all four
+    -- bits at once and the D-cache invalidate was silently dropped. Pending
+    -- bits now emit on the following cycles until all are consumed.
+    if CACR(3) = '1' then
       CACR(3) <= '0';   -- Clear CI (Clear Instruction Cache)
-      CACR(10) <= '0';  -- Clear CED (Clear Entry in Data Cache)
+    elsif CACR(11) = '1' then
       CACR(11) <= '0';  -- Clear CD (Clear Data Cache)
+    elsif CACR(2) = '1' then
+      CACR(2) <= '0';   -- Clear CEI (Clear Entry in Instruction Cache)
+    elsif CACR(10) = '1' then
+      CACR(10) <= '0';  -- Clear CED (Clear Entry in Data Cache)
     end if;
 	  end if;
 	end if;
@@ -8912,7 +13009,12 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 	case movec_regsel is
 		when X"000" => movec_data <= "00000000000000000000000000000" & SFC;
 		when X"001" => movec_data <= "00000000000000000000000000000" & DFC;
-	  when X"002" => movec_data <= CACR; -- CACR full 32-bit read
+		  -- MC68030 MOVEC reads expose only the persistent CACR state.  Cache
+		  -- clear commands (CEI/CI/CED/CD) are write-only/self-clearing and must
+		  -- not leak if a MOVEC read follows their write before the next enabled
+		  -- clock.  WinUAE uses the same architectural read mask ($3313), while
+		  -- writes accept the wider command mask ($3F1F).
+		  when X"002" => movec_data <= CACR and x"00003313";
 	  when X"800" => movec_data <= USP;  -- BUG #18: USP -- 68010+
 	  when X"801" => movec_data <= VBR;  -- 68010+
 	  when X"802" => movec_data <= CAAR; -- 68020+
@@ -8940,6 +13042,19 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
 -- PMMU (68030) PMOVE register moves (Dn + memory read forms)
 -----------------------------------------------------------------------------
 
+  -- BUG #388's carry as a register (SE/30 2026-10-05): set_exec(pmmu_rd) as it
+  -- stood one clock ago, for pmmu_dn_read_wait (see there)
+  process(clk)
+  begin
+    if rising_edge(clk) then
+      if Reset = '1' then
+        pmmu_rd_carry <= '0';
+      else
+        pmmu_rd_carry <= set_exec(pmmu_rd);
+      end if;
+    end if;
+  end process;
+
   -- Drive PMMU register interface during PMOVE execution
   process(clk)
     -- variable sel   : std_logic_vector(3 downto 0);
@@ -8955,7 +13070,7 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
         pmmu_reg_fd_d   <= '0';
         -- BUG #199 FIX: Initialize pmove_ea_latched
         pmove_ea_latched <= (others => '0');
-      elsif clkena_in='1' then
+      elsif clkena_core='1' then
         -- BUG #19 FIX: pmmu_reg_we_d and pmmu_reg_re_d are combinational, don't drive them here
         -- Clear PMMU control signals by default (single-cycle pulses)
         -- pmmu_reg_we_d   <= '0';  -- REMOVED - combinational signal
@@ -9016,8 +13131,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
               -- For CRP/SRP choose part: HIGH word first, LOW word second
               -- BUG #188 FIX: Use next_micro_state for early setup (same fix as READ path)
               if (pmmu_brief(14 downto 10) = "10010") or (pmmu_brief(14 downto 10) = "10011") then
-                -- BUG #389 V2 FIX: Gate reg_part_d on clkena_lw, not just clkena_in.
-                -- This process runs on clkena_in='1', but during bus wait states (clkena_lw='0'),
+                -- BUG #389 V2 FIX: Gate reg_part_d on clkena_lw, not just clkena_core.
+                -- This process runs on clkena_core='1', but during bus wait states (clkena_lw='0'),
                 -- next_micro_state already shows the NEXT transition (e.g., pmove_mem_to_mmu_lo),
                 -- causing reg_part_d to be prematurely overwritten to '0' before the PMMU write
                 -- (which requires clkena_lw='1') can read the correct '1' value.
@@ -9114,8 +13229,8 @@ PROCESS (clk, cpu, OP1out, OP2out, opcode, exe_condition, nextpass, micro_state,
         -- during pmove_mem_to_mmu_hi and writes to CRP_L instead of CRP_H.
         -- Fix: Set reg_part_d based on next_micro_state one cycle early.
         -- This runs AFTER the pmmu_wr/rd blocks, so last-assignment-wins overrides them.
-        -- CRITICAL: Must gate on clkena_lw='1', NOT just clkena_in='1'!
-        -- During bus wait states (clkena_in='1', clkena_lw='0'), next_micro_state already
+        -- CRITICAL: Must gate on clkena_lw='1', NOT just clkena_core='1'!
+        -- During bus wait states (clkena_core='1', clkena_lw='0'), next_micro_state already
         -- shows the NEXT transition (e.g., pmove_mem_to_mmu_lo), which would prematurely
         -- overwrite reg_part_d to '0' before the PMMU write fires (requires clkena_lw='1').
         if clkena_lw='1' then
@@ -9227,10 +13342,11 @@ PROCESS (sndOPC, movem_mux)
 	END PROCESS;
 
 -- MC68030 address routing: direct when MMU disabled, translated when enabled
--- Identity address when the MMU is off OR during the instruction-prefetch grace
--- window (a still-prefetched opcode fetch that must not be re-translated).
-addr_out <= pmmu_addr_log_int when (pmmu_tc_en = '0' or mmu_grace_suppress = '1')
-            else pmmu_addr_phys_int;
+addr_xlat <= pmmu_addr_log_int when pmmu_tc_en = '0' else pmmu_addr_phys_int;
+-- a long fetch walks the aligned long: the translated address with the
+-- long's next byte in A1A0 (same page, so the translation of addr serves)
+addr_out <= addr_xlat(31 downto 2) & fetch_a10 when fetch_bus = '1' else addr_xlat;
+addr_log_out <= pmmu_addr_log_int(31 downto 2) & fetch_a10 when fetch_bus = '1' else pmmu_addr_log_int;
 
 -- Format Error debug latch: captures key state when trap_format_error fires
 -- Once latched, holds until reset so hardware debug can read it
@@ -9286,13 +13402,6 @@ debug_setnextpass <= '1' when setnextpass='1' else '0';
 
 -- DEBUG: BUG #213 - Address generation and opcode capture
 debug_TG68_PC <= TG68_PC;
--- DIAG (2026-06-21): carry the STABLE instr_boundary_pc (latched at setstate="01"
--- before the fault, holds through dispatch — no clkena clear/settle ambiguity).
--- For an external data fault this IS the stacked PC (berr_frame_pc <= instr_boundary_pc
--- at the data-fault frame build), so PFR0 = the resume PC the OS probe RTE would use.
-debug_berr_frame_pc <= instr_boundary_pc;
-debug_exe_opcode <= exe_opcode;
-debug_berr_opcode <= opcode;
 debug_memaddr_reg <= memaddr_reg;
 debug_memaddr_delta <= memaddr_delta;
 debug_oddout <= oddout;
@@ -9310,6 +13419,8 @@ debug_regfile_a0 <= regfile(8);
 debug_fline_context_valid <= fline_context_valid;
 debug_trap_1111 <= '1' when trap_1111='1' else '0';
 debug_trapmake <= '1' when trapmake='1' else '0';
+debug_exc_take <= '1' when micro_state = trap3 and clkena_lw = '1' else '0';
+debug_opcode_pc <= opcode_pc;
 debug_pmmu_brief <= pmmu_brief;
 
 -- DEBUG: Address computation diagnosis
@@ -9334,6 +13445,7 @@ debug_fline_opcode_latch <= fline_opcode_latch;
 debug_pmmu_ea_mode_latched <= pmmu_ea_mode_latched;
 debug_exec_direct_delta <= '1' when exec(direct_delta)='1' else '0';
 debug_exec_directPC <= '1' when exec(directPC)='1' else '0';
+debug_bus_beat_poisoned <= '1' when bus_beat_poisoned='1' else '0';
 debug_exec_mem_addsub <= '1' when exec(mem_addsub)='1' else '0';
 debug_set_addrlong <= '1' when set(addrlong)='1' else '0';
 debug_mdelta_src <= x"00";
@@ -9391,6 +13503,8 @@ debug_pmmu_fault_was_cleared <= pmmu_fault_was_cleared;
 debug_pmmu_fault_rw <= pmmu_fault_rw_out;
 debug_pmmu_fault_is_insn <= pmmu_fault_is_insn_out;
 debug_pmmu_fault_fc <= pmmu_fault_fc_out;
+debug_pmmu_fault_addr  <= pmmu_fault_addr_out;
+debug_pmmu_fault_mmusr <= pmmu_fault_stat(15 downto 0);
 
 -- DEBUG: CHK/Group2 exception frame probes
 debug_make_trace         <= make_trace;
@@ -9410,6 +13524,62 @@ debug_rte_format_word    <= rte_format_word;
 debug_rte_mmu_fix_ssw    <= rte_mmu_fix_ssw;
 debug_rte_mmu_fix_opcode <= rte_mmu_fix_opcode;
 debug_rte_mmu_fix_write  <= rte_mmu_fix_commit;
+debug_rte_fmt_a_state1 <= rte_fmt_a_state1;
+debug_rte_fmt_a_ssw <= rte_fmt_a_ssw;
+debug_rte_fmt_a_fault_addr <= rte_fmt_a_fault_addr;
+debug_rte_fmt_a_data_out <= rte_fmt_a_data_out;
+debug_rte_fmt_a_replay_needed <= rte_fmt_a_replay_needed;
+debug_rte_fmt_a_replay <= '1' when micro_state = rte_mmu_replay else '0';
 debug_rte_format_b_version_error <= rte_format_b_version_error;
+debug_pflush <= pmmu_pflush_req & pmmu_brief(12 downto 10) & pmmu_brief(7 downto 5) & pmmu_cmd_fc & pmmu_cmd_addr;
+
+-- synthesis translate_off
+diag_rte_events : PROCESS (clk)
+BEGIN
+	IF rising_edge(clk) THEN
+			IF clkena_lw = '1' THEN
+				IF rte_mmu_fix_commit = '1' THEN
+				report "FIX_COMMIT: tg68_pc=" & integer'image(conv_integer(TG68_PC(15 downto 0))) &
+				       " fix_opcode=" & integer'image(conv_integer(rte_mmu_fix_opcode)) severity note;
+			END IF;
+			IF exec(ea_to_pc) = '1' AND clkena_lw = '1' AND ea_to_pc_datum_invalid = '0' THEN
+				-- the third round (2026-10-21): which state loads the PC from an EA (a MOVES.L Rn,(xxx).L jumped to Rn's value)
+				report "EA_TO_PC: ms=" & micro_states'image(micro_state) &
+				       " opcode=" & integer'image(conv_integer(opcode)) &
+				       " exe_opcode=" & integer'image(conv_integer(exe_opcode)) &
+				       " addr_lo=" & integer'image(conv_integer(addr(15 downto 0))) &
+				       " addr_hi=" & integer'image(conv_integer(addr(31 downto 16))) &
+				       " pc_lo=" & integer'image(conv_integer(TG68_PC(15 downto 0))) severity note;
+			END IF;
+			IF exec(directPC) = '1' AND clkena_lw = '1' THEN
+				report "RTE_RESUME: target=" & integer'image(conv_integer(data_read(15 downto 0))) &
+				       " bv=" & std_logic'image(beat_valid) &
+				       " poison=" & std_logic'image(bus_beat_poisoned) &
+				       " dirty=" & std_logic'image(bus_datum_dirty) &
+				       " retry=" & std_logic'image(directpc_retry_hold) &
+				       " make=" & std_logic'image(make_berr) &
+				       " meta=" & std_logic'image(berr_pmmu_fault_valid) &
+				       " insn=" & std_logic'image(berr_pmmu_fault_is_insn) &
+				       " trapmake=" & bit'image(trapmake) &
+				       " pf=" & std_logic'image(pmmu_fault) &
+				       " pf_insn=" & std_logic'image(pmmu_fault_is_insn_out) &
+				       " state=" & integer'image(conv_integer(state))
+				       severity note;
+			END IF;
+		END IF;
+		IF clkena_core = '1' AND (micro_state = berr_fill OR micro_state = berr1 OR micro_state = berr2 OR
+		                        micro_state = berr3 OR micro_state = berr4 OR micro_state = berr5 OR
+		                        micro_state = berr6 OR micro_state = berr7 OR micro_state = berr8) THEN
+			report "BERRPUSH: addr=" & integer'image(conv_integer(memaddr(15 downto 0))) &
+			       " state=" & integer'image(conv_integer(state)) &
+			       " pf=" & std_logic'image(pmmu_fault) &
+			       " pb=" & std_logic'image(pmmu_busy) &
+			       " mm5=" & std_logic'image(memmaskmux(5)) &
+			       " pend=" & std_logic'image(mmu_restart_pending) &
+			       " soft=" & std_logic'image(mmu_restart_soft) severity note;
+		END IF;
+	END IF;
+END PROCESS;
+-- synthesis translate_on
 
 END;

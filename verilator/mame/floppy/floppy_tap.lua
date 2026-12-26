@@ -1,6 +1,6 @@
 -- floppy_tap.lua — capture every CPU access to the VIA1 and SWIM/IWM windows of
 -- MAME's `maclc`, in execution order, so we can reconstruct the drive-sense
--- (drive-ID) reads the Sony driver performs.  See docs/handoff_mame_floppy_driveid_2026-06-13.md.
+-- (drive-ID) reads the Sony driver performs.
 --
 -- Why a raw bus log + offline reconstruction (not a smart in-Lua decoder):
 --   * The sense register index is {ca2,ca1,ca0,SEL}.  ca0/ca1/ca2 + q6/q7 are

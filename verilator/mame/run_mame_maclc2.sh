@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # run_mame_maclc2.sh — run MAME's `maclc2` (Macintosh LC II, 68030) headless as
 # ground truth for the LC II core. Sibling of run_mame.sh (which targets maclc).
-# See docs/handoff_asc_chime_mame_2026-06-15.md (ASC startup-chime capture).
 #
 # Usage:
 #   verilator/mame/run_mame_maclc2.sh [extra mame args...]

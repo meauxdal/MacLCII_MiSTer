@@ -1,5 +1,5 @@
 -- asc_trace.lua — MAME maclc2 ground-truth capture for the LC II startup-chime
--- ASC FIFO hang (docs/handoff_asc_chime_mame_2026-06-15.md).
+-- ASC FIFO hang.
 --
 -- The LC II boot reaches the chime then hangs in our core's 4-PC loop polling
 -- ASC FIFOSTAT ($F14804 bit0 = STAT_HALF_FULL_A) for "FIFO half-empty". This
@@ -33,7 +33,7 @@
 --         verilator/mame/run_mame.sh ... (but run_mame.sh hardcodes `maclc`;
 --       use run_mame_maclc2.sh, or invoke mame directly with system maclc2.)
 --
--- Gotchas honored (docs/mame_compare.md): install taps on the first
+-- Gotchas honored: install taps on the first
 -- register_frame_done; keep tap refs in a table; buffer lines and flush
 -- per-frame; the $F14xxx window is in the V8 map (a00000-ffffff), NOT low
 -- memory, so it is NOT killed by the overlay/RAM-config remaps (no reinstall
